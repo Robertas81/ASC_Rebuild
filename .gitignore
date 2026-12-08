@@ -9,6 +9,7 @@ venv/
 
 # Runtime portable user data, logs, and Rescue Center backups
 data/
+ASC_Studio_Data/
 
 # Environment & secrets
 .env

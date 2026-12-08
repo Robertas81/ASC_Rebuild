@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-font="normal">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Advanced SystemCare Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar" aria-label="Main Navigation">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="32" height="32">
+            <defs>
+              <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#00e0c6"/>
+                <stop offset="100%" stop-color="#0090ff"/>
+              </linearGradient>
+            </defs>
+            <path d="M18 3 L31 8 V18 C31 26 25 31 18 34 C11 31 5 26 5 18 V8 Z" fill="none" stroke="url(#bg)" stroke-width="2.6"/>
+            <path d="M12 18 L16.2 22.2 L24.5 13.5" fill="none" stroke="#00e0c6" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">SystemCare</div>
+          <div class="brand-sub">Studio v20</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="care">
+          <span class="nav-icon">&#9737;</span>
+          <span class="nav-label">Care</span>
+        </button>
+        <button class="nav-item" data-tab="custom-clean">
+          <span class="nav-icon">&#10023;</span>
+          <span class="nav-label">Custom Clean</span>
+        </button>
+        <button class="nav-item" data-tab="speedup">
+          <span class="nav-icon">&#9889;</span>
+          <span class="nav-label">Speed Up</span>
+        </button>
+        <button class="nav-item" data-tab="protect">
+          <span class="nav-icon">&#128737;</span>
+          <span class="nav-label">Protect</span>
+        </button>
+        <button class="nav-item" data-tab="updater">
+          <span class="nav-icon">&#8635;</span>
+          <span class="nav-label">Software Updater</span>
+        </button>
+        <button class="nav-item" data-tab="monitor">
+          <span class="nav-icon">&#9874;</span>
+          <span class="nav-label">Monitor &amp; Rescue</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="priv-pill" id="adminBadge">Standard Mode</div>
+        <button class="btn-ghost btn-sm full-width" id="btnOpenSettings">&#9881; Settings &amp; Logs</button>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <div class="main-area">
+      <!-- Top Status Header -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="pageTitle">Care</h1>
+          <span class="topbar-meta" id="lastScanMeta">Ready to scan</span>
+        </div>
+        <div class="topbar-right">
+          <button class="pill-btn" id="btnQuickRam" title="Trim working sets via EmptyWorkingSet">
+            <span class="dot dot-teal"></span> Clean RAM
+          </button>
+          <button class="pill-btn" id="btnQuickRescue" title="Open Rescue Center backups">
+            Rescue Center <span class="badge" id="rescueCountBadge">0</span>
+          </button>
+          <button class="pill-btn" id="btnThemeToggle" title="Toggle Dark/Light Skin">Theme</button>
+        </div>
+      </header>
+
+      <!-- TAB 1: CARE -->
+      <main class="tab-panel active" id="tab-care">
+        <!-- Idle / Scan Launcher View -->
+        <section id="care-idle-view" class="care-stage">
+          <div class="mode-switch" role="tablist">
+            <button class="mode-btn active" id="btnModeAI" data-mode="ai">AI Mode</button>
+            <button class="mode-btn" id="btnModeManual" data-mode="manual">Manual Mode</button>
+          </div>
+          <p class="care-subtitle" id="careModeDesc">
+            AI Mode automatically scans privacy traces, junk files, broken shortcuts, registry, optimizations, and system security in one click.
+          </p>
+
+          <div class="radar-wrap">
+            <button class="scan-orb" id="btnStartScan" aria-label="Start Care Scan">
+              <span class="orb-ring"></span>
+              <span class="orb-label">SCAN</span>
+              <span class="orb-sub">1-Click PC Care</span>
+            </button>
+          </div>
+
+          <div id="manualModulesBox" class="manual-modules hidden">
+            <div class="manual-toolbar">
+              <label class="check-inline">
+                <input type="checkbox" id="chkSelectAllModules" checked /> Select All Modules
+              </label>
+              <span class="muted" id="selectedModuleCount">12 selected</span>
+            </div>
+            <div class="module-grid" id="careModuleGrid"></div>
+          </div>
+        </section>
+
+        <!-- Active Scanning / Fixing View -->
+        <section id="care-progress-view" class="care-stage hidden">
+          <div class="progress-hero">
+            <div class="ring-gauge" id="careGauge">
+              <svg viewBox="0 0 160 160">
+                <circle class="gauge-bg" cx="80" cy="80" r="68"/>
+                <circle class="gauge-fg" id="careGaugeArc" cx="80" cy="80" r="68" stroke-dasharray="427.26" stroke-dashoffset="427.26"/>
+              </svg>
+              <div class="gauge-center">
+                <div class="gauge-pct" id="careProgressPct">0%</div>
+                <div class="gauge-state" id="careProgressState">Scanning...</div>
+              </div>
+            </div>
+            <div class="progress-info">
+              <h2 id="careActiveModule">Initializing multi-module scanner...</h2>
+              <p class="muted" id="careActiveDetail">Checking Windows environment</p>
+              <div class="progress-stats" id="careLiveStats">
+                <div class="mini-stat"><strong id="liveIssues">0</strong><span>Items Found</span></div>
+                <div class="mini-stat"><strong id="liveBytes">0 B</strong><span>Reclaimable</span></div>
+              </div>
+              <div class="progress-actions">
+                <button class="btn-danger" id="btnStopCare">Stop</button>
+              </div>
+            </div>
+          </div>
+          <div class="module-status-strip" id="careModuleStrip"></div>
+        </section>
+
+        <!-- Scan Results View -->
+        <section id="care-results-view" class="results-stage hidden">
+          <div class="results-banner">
+            <div class="health-pill" id="resHealthBadge">GOOD</div>
+            <div class="results-banner-text">
+              <h2 id="resHeadline">Scan completed</h2>
+              <p class="muted" id="resSubline"></p>
+            </div>
+            <div class="results-banner-actions">
+              <button class="btn-ghost" id="btnCareBack">Back</button>
+              <button class="btn-primary btn-lg" id="btnCareFixNow">Fix Selected</button>
+            </div>
+          </div>
+
+          <div class="alert-bar hidden" id="browserRunningAlert"></div>
+
+          <div class="results-split">
+            <div class="results-cats" id="resCategoryList"></div>
+            <div class="results-detail">
+              <div class="detail-toolbar">
+                <strong id="detailCatTitle">All Issues</strong>
+                <div class="toolbar-btns">
+                  <button class="btn-ghost btn-xs" id="btnSelAllItems">Select All</button>
+                  <button class="btn-ghost btn-xs" id="btnDeselAllItems">Deselect</button>
+                  <button class="btn-ghost btn-xs" id="btnInvertItems">Invert</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th style="width:32px"></th>
+                      <th>Item</th>
+                      <th>Details / Recommendation</th>
+                      <th style="width:90px">Size</th>
+                      <th style="width:120px">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="resItemsBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Fix Completed Summary View -->
+        <section id="care-fixed-view" class="care-stage hidden">
+          <div class="fixed-card">
+            <div class="fixed-icon">&#10003;</div>
+            <h2>Fix Completed!</h2>
+            <p class="muted" id="fixedSummaryText"></p>
+            <div class="fixed-metrics" id="fixedMetricsGrid"></div>
+            <div id="fixedSkippedBox" class="alert-bar hidden"></div>
+            <div class="fixed-actions">
+              <button class="btn-ghost" id="btnFixedRescue">View Rescue Backup</button>
+              <button class="btn-primary" id="btnFixedFinish">Finish</button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- TAB 2: CUSTOM CLEAN -->
+      <main class="tab-panel" id="tab-custom-clean">
+        <div class="panel-header">
+          <div>
+            <h2>Custom Clean</h2>
+            <p class="muted">Find duplicate files (SHA-256 verified) and large space-consuming files across any drive or folder.</p>
+          </div>
+          <div class="subtab-bar">
+            <button class="subtab-btn active" data-cc-mode="large">Large File Finder</button>
+            <button class="subtab-btn" data-cc-mode="duplicates">Duplicate File Finder</button>
+          </div>
+        </div>
+
+        <div class="card filter-bar">
+          <div class="form-row">
+            <label>Target Folder / Drive</label>
+            <input type="text" id="ccRootPath" class="input" placeholder="e.g. C:\Users\...\Downloads" />
+            <div class="quick-pills" id="ccQuickFolders"></div>
+          </div>
+          <div class="form-row inline-controls">
+            <div id="ccLargeOpts" class="inline-group">
+              <label>Min File Size (MB):</label>
+              <input type="number" id="ccMinMb" class="input input-sm" value="25" min="1" max="10000" />
+            </div>
+            <div id="ccDupOpts" class="inline-group hidden">
+              <label>Min Duplicate Size (KB):</label>
+              <input type="number" id="ccMinKb" class="input input-sm" value="10" min="1" max="100000" />
+            </div>
+            <button class="btn-primary" id="btnRunCustomClean">Scan Now</button>
+            <button class="btn-danger hidden" id="btnDeleteSelectedCC">Recycle Selected</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <strong id="ccResultTitle">Select a folder and click Scan Now</strong>
+            <span class="muted" id="ccResultSummary"></span>
+          </div>
+          <div class="table-wrap" id="ccResultsContainer">
+            <div class="empty-state">No scan run yet. Choose Downloads, Documents, Desktop, or any drive above.</div>
+          </div>
+        </div>
+      </main>
+
+      <!-- TAB 3: SPEED UP -->
+      <main class="tab-panel" id="tab-speedup">
+        <div class="speedup-top-grid">
+          <div class="card turbo-card">
+            <div class="card-head">
+              <div>
+                <h3>Turbo Boost</h3>
+                <p class="muted">Switch power profile and trim idle RAM working sets for instant responsiveness.</p>
+              </div>
+              <span class="status-chip" id="turboStatusChip">OFF</span>
+            </div>
+            <div class="turbo-modes">
+              <button class="chip-btn active" data-tmode="work">Work Mode</button>
+              <button class="chip-btn" data-tmode="game">Game Mode</button>
+              <button class="chip-btn" data-tmode="economy">Economy Mode</button>
+            </div>
+            <div class="turbo-footer">
+              <div class="muted" id="turboStatsText">Ready to optimize power plan &amp; memory</div>
+              <button class="btn-primary" id="btnToggleTurbo">Turn On</button>
+            </div>
+          </div>
+
+          <div class="card ram-card">
+            <div class="card-head">
+              <div>
+                <h3>Smart RAM Clean</h3>
+                <p class="muted">Live working-set trimmer via Win32 <code>EmptyWorkingSet</code>.</p>
+              </div>
+              <strong class="big-stat" id="suRamPct">--%</strong>
+            </div>
+            <div class="bar-track"><div class="bar-fill" id="suRamBar" style="width:0%"></div></div>
+            <div class="turbo-footer">
+              <span class="muted" id="suRamDetail">Loading memory info...</span>
+              <button class="btn-secondary" id="btnSpeedCleanRam">Clean RAM Now</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="subtab-bar mt-16">
+          <button class="subtab-btn active" data-su-tab="startup">Startup Optimizer</button>
+          <button class="subtab-btn" data-su-tab="deep">Deep Optimization</button>
+        </div>
+
+        <div class="card" id="su-startup-panel">
+          <div class="card-head">
+            <strong>Windows Startup Items</strong>
+            <button class="btn-ghost btn-xs" id="btnRefreshStartup">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Command / Path</th>
+                  <th style="width:90px">Impact</th>
+                  <th style="width:110px">Status</th>
+                  <th style="width:110px">Action</th>
+                </tr>
+              </thead>
+              <tbody id="startupTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card hidden" id="su-deep-panel">
+          <div class="card-head">
+            <strong>Deep System, Network &amp; Disk Optimizations</strong>
+            <button class="btn-primary btn-sm" id="btnApplyAllDeep">Optimize All Safe</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Group</th>
+                  <th>Optimization</th>
+                  <th>Current</th>
+                  <th>Recommended</th>
+                  <th style="width:110px">Action</th>
+                </tr>
+              </thead>
+              <tbody id="deepOptTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </main>
+
+      <!-- TAB 4: PROTECT -->
+      <main class="tab-panel" id="tab-protect">
+        <div class="protect-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>Antivirus Protection</h3>
+              <span class="status-chip" id="protAvChip">Checking...</span>
+            </div>
+            <div id="protAvBody" class="muted">Querying WMI root\SecurityCenter2...</div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h3>Windows Firewall</h3>
+              <span class="status-chip" id="protFwChip">Checking...</span>
+            </div>
+            <div id="protFwBody" class="muted">Checking Domain, Private, and Public profiles...</div>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <div>
+              <h3>Security Reinforce</h3>
+              <p class="muted">Hardens RemoteRegistry, blank-password logons, hidden admin shares, UAC, and USB AutoPlay.</p>
+            </div>
+            <button class="btn-primary btn-sm" id="btnApplyReinforceAll">Reinforce All</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Security Policy</th>
+                  <th>Current</th>
+                  <th>Status</th>
+                  <th style="width:110px">Action</th>
+                </tr>
+              </thead>
+              <tbody id="reinforceTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="protect-grid mt-16">
+          <div class="card">
+            <div class="card-head">
+              <h3>Browser Anti-Tracking &amp; Cache</h3>
+              <button class="btn-ghost btn-xs" id="btnRefreshProtect">Refresh</button>
+            </div>
+            <div id="browserPrivacyList"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>File Shredder (DoD 5220.22-M)</h3>
+              <span class="badge">3-Pass Overwrite</span>
+            </div>
+            <p class="muted">Permanently overwrites a single file (0x00, 0xFF, random) so it cannot be recovered. System folders are protected.</p>
+            <div class="form-row mt-8">
+              <input type="text" id="shredFilePath" class="input" placeholder="Full path to file to shred..." />
+              <button class="btn-danger" id="btnShredFile">Shred File</button>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- TAB 5: SOFTWARE UPDATER -->
+      <main class="tab-panel" id="tab-updater">
+        <div class="panel-header">
+          <div>
+            <h2>Software Updater</h2>
+            <p class="muted">Scans installed applications and checks for available updates via Windows Package Manager (<code>winget</code>).</p>
+          </div>
+          <button class="btn-primary" id="btnCheckUpdates">Check for Updates</button>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <strong id="updaterOutdatedTitle">Outdated Software</strong>
+            <span class="muted" id="updaterNote">Click "Check for Updates" to scan</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Application</th>
+                  <th>Package ID</th>
+                  <th>Current</th>
+                  <th>Available</th>
+                  <th style="width:140px">Action</th>
+                </tr>
+              </thead>
+              <tbody id="outdatedTableBody">
+                <tr><td colspan="5" class="empty-cell">Click "Check for Updates" to scan with winget.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <strong id="installedAppsTitle">Installed Applications</strong>
+            <input type="text" id="installedFilter" class="input input-sm" placeholder="Filter installed apps..." />
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Version</th>
+                  <th>Publisher</th>
+                </tr>
+              </thead>
+              <tbody id="installedTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </main>
+
+      <!-- TAB 6: PERFORMANCE MONITOR & RESCUE CENTER -->
+      <main class="tab-panel" id="tab-monitor">
+        <div class="subtab-bar">
+          <button class="subtab-btn active" data-mon-tab="live">Live Performance Monitor</button>
+          <button class="subtab-btn" data-mon-tab="rescue">Rescue Center (Backups &amp; Restore)</button>
+        </div>
+
+        <div id="mon-live-panel">
+          <div class="telemetry-grid">
+            <div class="card metric-card">
+              <div class="metric-label">CPU Usage</div>
+              <div class="metric-val" id="monCpuVal">--%</div>
+              <div class="bar-track"><div class="bar-fill" id="monCpuBar"></div></div>
+              <canvas id="cpuSpark" width="220" height="36"></canvas>
+            </div>
+            <div class="card metric-card">
+              <div class="metric-label">Memory (RAM)</div>
+              <div class="metric-val" id="monRamVal">--%</div>
+              <div class="bar-track"><div class="bar-fill" id="monRamBar"></div></div>
+              <div class="muted small" id="monRamSub">--</div>
+            </div>
+            <div class="card metric-card">
+              <div class="metric-label">Network Speed</div>
+              <div class="metric-val net-val"><span id="monNetDown">0 B/s</span></div>
+              <div class="muted small">Download &bull; Upload: <strong id="monNetUp">0 B/s</strong></div>
+            </div>
+            <div class="card metric-card">
+              <div class="metric-label">Thermals &amp; Drives</div>
+              <div class="metric-val" id="monTempVal">N/A</div>
+              <div class="muted small" id="monDiskHealthSub">Checking physical disks...</div>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head">
+              <strong>Storage Volumes</strong>
+              <span class="muted" id="monProcCount">-- processes</span>
+            </div>
+            <div class="drives-grid" id="monDrivesGrid"></div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head">
+              <strong>Top Processes by RAM Usage</strong>
+              <button class="btn-secondary btn-xs" id="btnMonCleanRam">Clean RAM</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Process</th>
+                    <th style="width:90px">PID</th>
+                    <th style="width:90px">Threads</th>
+                    <th style="width:110px">Working Set</th>
+                    <th style="width:100px">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="monProcBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="mon-rescue-panel" class="hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3>Rescue Center</h3>
+                <p class="muted">Every registry fix, optimization, security policy, or Turbo Boost power plan change is backed up here for 1-click undo.</p>
+              </div>
+              <button class="btn-ghost btn-xs" id="btnRefreshRescue">Refresh</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Snapshot</th>
+                    <th>Category</th>
+                    <th>Created</th>
+                    <th>Items</th>
+                    <th>Status</th>
+                    <th style="width:160px">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="rescueTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>Settings, Ignore List &amp; Logs</h2>
+        <button class="btn-ghost btn-sm" id="btnCloseSettings">&times;</button>
+      </div>
+      <div class="subtab-bar">
+        <button class="subtab-btn active" data-set-tab="general">General</button>
+        <button class="subtab-btn" data-set-tab="ignore">Ignore List</button>
+        <button class="subtab-btn" data-set-tab="logs">Activity Logs</button>
+      </div>
+
+      <div id="set-general" class="modal-body">
+        <div class="setting-row">
+          <div>
+            <strong>Skin Theme</strong>
+            <div class="muted small">Switch between Dark (ASC Classic) and Light UI</div>
+          </div>
+          <select id="setTheme" class="input input-sm">
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>Font Size</strong>
+            <div class="muted small">Adjust interface readability</div>
+          </div>
+          <select id="setFontSize" class="input input-sm">
+            <option value="normal">Normal</option>
+            <option value="large">Large</option>
+            <option value="huge">Huge</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>Keep Windows Temp Files (Days)</strong>
+            <div class="muted small">Skip temporary files modified within this many days</div>
+          </div>
+          <input type="number" id="setTempDays" class="input input-sm" min="0" max="365" value="1" />
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>Secure File Deletion (DoD 5220.22-M)</strong>
+            <div class="muted small">3-pass overwrite when cleaning junk &amp; privacy files (slower)</div>
+          </div>
+          <input type="checkbox" id="setDodDelete" />
+        </div>
+        <div class="modal-actions">
+          <button class="btn-ghost" id="btnResetSettings">Recommended Defaults</button>
+          <button class="btn-primary" id="btnSaveSettings">Save Settings</button>
+        </div>
+      </div>
+
+      <div id="set-ignore" class="modal-body hidden">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Module</th><th>Target</th><th>Added</th><th style="width:90px">Action</th></tr>
+            </thead>
+            <tbody id="ignoreTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="set-logs" class="modal-body hidden">
+        <div class="card-head">
+          <span class="muted">Portable activity log</span>
+          <button class="btn-ghost btn-xs" id="btnClearLogs">Clear Logs</button>
+        </div>
+        <pre class="log-box" id="activityLogBox"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

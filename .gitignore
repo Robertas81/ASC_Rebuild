@@ -1,0 +1,23 @@
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime portable user data, logs, and Rescue Center backups
+data/
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

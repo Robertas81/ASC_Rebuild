@@ -6,8 +6,8 @@ Mirrors ASC.exe's FUN_008028b0 weighted scan orchestrator and TForm_ASC state ma
 
 from __future__ import annotations
 
+import copy
 import os
-import shutil
 import threading
 import time
 import uuid
@@ -46,6 +46,15 @@ CARE_MODULES: list[dict[str, Any]] = [
 MODULE_MAP = {m["id"]: m for m in CARE_MODULES}
 
 
+def _env_path(var_name: str, default: str = "") -> Path | None:
+    """Return a Path only if the environment variable is non-empty (prevents Path('') -> CWD)."""
+    raw = (os.environ.get(var_name) or default).strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    return p if p.exists() and p.is_dir() else None
+
+
 def _read_reg(hive: int, subkey: str, name: str) -> tuple[bool, Any, int | None]:
     try:
         with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as k:
@@ -74,6 +83,8 @@ def _scan_dir_files(
                     continue
                 fp = os.path.join(root, fn)
                 try:
+                    if os.path.islink(fp):
+                        continue
                     st = os.stat(fp)
                     if cutoff is not None and st.st_mtime > cutoff:
                         continue
@@ -86,11 +97,12 @@ def _scan_dir_files(
 
 
 class CareEngine:
-    """Thread-safe Care scan & fix orchestrator with live state polling/streaming."""
+    """Thread-safe Care scan & fix orchestrator with per-run isolation and cancellation."""
 
     def __init__(self, store: PortableStore) -> None:
         self.store = store
         self._lock = threading.RLock()
+        self._run_id: int = 0
         self._cancel_event = threading.Event()
         self._worker: threading.Thread | None = None
         self._state: dict[str, Any] = self._idle_state()
@@ -107,7 +119,7 @@ class CareEngine:
             "started_at": None,
             "finished_at": None,
             "duration_sec": 0.0,
-            "modules": {},          # module_id -> {id, name, group, status, count, bytes, items: [...]}
+            "modules": {},
             "summary": {
                 "total_issues": 0,
                 "clean_issues": 0,
@@ -123,39 +135,41 @@ class CareEngine:
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
-            return {
-                "status": self._state["status"],
-                "mode": self._state["mode"],
-                "progress": self._state["progress"],
-                "current_module": self._state["current_module"],
-                "current_module_name": self._state["current_module_name"],
-                "current_detail": self._state["current_detail"],
-                "running_browsers": list(self._state["running_browsers"]),
-                "started_at": self._state["started_at"],
-                "finished_at": self._state["finished_at"],
-                "duration_sec": self._state["duration_sec"],
-                "modules": self._state["modules"],
-                "summary": dict(self._state["summary"]),
-                "fix_result": self._state["fix_result"],
-            }
+            return copy.deepcopy(self._state)
 
     def reset_to_idle(self) -> dict[str, Any]:
-        self._cancel_event.set()
         with self._lock:
+            self._cancel_event.set()
+            self._run_id += 1
             self._state = self._idle_state()
-            return self.get_state()
+            return copy.deepcopy(self._state)
 
     def stop(self) -> dict[str, Any]:
-        self._cancel_event.set()
+        """Request cooperative cancellation; worker writes the final consistent state."""
         with self._lock:
+            self._cancel_event.set()
             if self._state["status"] == "wsScanning":
-                self._state["status"] = "wsScanFinished"
-                self._state["current_detail"] = "Scan stopped by user"
-                self._recompute_summary_locked()
+                self._state["current_detail"] = "Stopping scan..."
             elif self._state["status"] == "wsFixing":
-                self._state["status"] = "wsFixed"
-                self._state["current_detail"] = "Fix stopped by user"
-            return self.get_state()
+                self._state["current_detail"] = "Stopping fix..."
+            return copy.deepcopy(self._state)
+
+    def remove_ignored_from_state(self, module: str, target: str) -> None:
+        """Keep active scan results in sync when a user ignores an item."""
+        norm = target.strip().lower()
+        with self._lock:
+            mod = self._state["modules"].get(module)
+            if not mod:
+                return
+            mod["items"] = [
+                it for it in mod["items"]
+                if it.get("target", "").strip().lower() != norm
+            ]
+            mod["count"] = len(mod["items"])
+            total_b = sum(int(it.get("bytes", 0)) for it in mod["items"])
+            mod["bytes"] = total_b
+            mod["bytes_fmt"] = format_bytes(total_b)
+            self._recompute_summary_locked()
 
     def start_scan(self, mode: str = "ai", selected_modules: list[str] | None = None) -> dict[str, Any]:
         with self._lock:
@@ -166,12 +180,17 @@ class CareEngine:
             if mode == "ai":
                 mod_ids = [m["id"] for m in CARE_MODULES]
             else:
-                mod_ids = [m for m in (selected_modules or cfg["selected_modules"]) if m in MODULE_MAP]
+                raw_selected = cfg["selected_modules"] if selected_modules is None else selected_modules
+                mod_ids = [m for m in raw_selected if m in MODULE_MAP]
                 if not mod_ids:
                     return {"ok": False, "error": "Please select at least one item to scan."}
 
             self.store.update_config({"care_mode": mode, "selected_modules": mod_ids})
-            self._cancel_event.clear()
+            self._run_id += 1
+            run_id = self._run_id
+            cancel_event = threading.Event()
+            self._cancel_event = cancel_event
+
             self._state = self._idle_state()
             self._state["status"] = "wsScanning"
             self._state["mode"] = mode
@@ -189,102 +208,134 @@ class CareEngine:
                     "bytes_fmt": "0 B",
                     "items": [],
                 }
+            snap = copy.deepcopy(self._state)
 
         self.store.log(f"Care Scan started (mode={mode}, modules={len(mod_ids)})")
-        self._worker = threading.Thread(target=self._run_scan_worker, args=(mod_ids,), daemon=True)
+        self._worker = threading.Thread(
+            target=self._run_scan_worker,
+            args=(run_id, cancel_event, mod_ids),
+            daemon=True,
+        )
         self._worker.start()
-        return {"ok": True, "state": self.get_state()}
+        return {"ok": True, "state": snap}
 
-    def _run_scan_worker(self, mod_ids: list[str]) -> None:
+    def _run_scan_worker(self, run_id: int, cancel_event: threading.Event, mod_ids: list[str]) -> None:
         t0 = time.perf_counter()
         total_weight = sum(MODULE_MAP[m]["weight"] for m in mod_ids) or 1
         done_weight = 0
+        was_stopped = False
 
-        for mid in mod_ids:
-            if self._cancel_event.is_set():
-                break
-            meta = MODULE_MAP[mid]
+        try:
+            for mid in mod_ids:
+                if cancel_event.is_set():
+                    was_stopped = True
+                    break
+                meta = MODULE_MAP[mid]
+                with self._lock:
+                    if self._run_id != run_id:
+                        return
+                    self._state["current_module"] = mid
+                    self._state["current_module_name"] = meta["name"]
+                    self._state["current_detail"] = f"Scanning {meta['name']}..."
+                    self._state["modules"][mid]["status"] = "scanning"
+
+                try:
+                    items = self._scan_single_module(mid)
+                except Exception as exc:
+                    items = []
+                    self.store.log(f"Care Scan error in {mid}: {exc}")
+
+                if cancel_event.is_set():
+                    was_stopped = True
+                    break
+
+                filtered = [it for it in items if not self.store.is_ignored(mid, it.get("target", it.get("id", "")))]
+                total_b = sum(int(it.get("bytes", 0)) for it in filtered)
+
+                done_weight += meta["weight"]
+                pct = min(99, int((done_weight / total_weight) * 100))
+
+                with self._lock:
+                    if self._run_id != run_id:
+                        return
+                    self._state["modules"][mid].update({
+                        "status": "done",
+                        "count": len(filtered),
+                        "bytes": total_b,
+                        "bytes_fmt": format_bytes(total_b),
+                        "items": filtered,
+                    })
+                    self._state["progress"] = pct
+                    self._recompute_summary_locked()
+        except Exception as exc:
+            self.store.log(f"Care Scan fatal worker error: {exc}")
+        finally:
+            elapsed = round(time.perf_counter() - t0, 2)
+            summary = None
+            mode_val = "ai"
             with self._lock:
-                self._state["current_module"] = mid
-                self._state["current_module_name"] = meta["name"]
-                self._state["current_detail"] = f"Scanning {meta['name']}..."
-                self._state["modules"][mid]["status"] = "scanning"
+                if self._run_id == run_id:
+                    for mod in self._state["modules"].values():
+                        if mod["status"] == "scanning":
+                            mod["status"] = "skipped"
+                    self._state["progress"] = 100 if not was_stopped else self._state["progress"]
+                    self._state["status"] = "wsScanFinished"
+                    self._state["finished_at"] = local_now_str()
+                    self._state["duration_sec"] = elapsed
+                    self._state["current_module"] = None
+                    self._state["current_detail"] = "Scan stopped by user" if was_stopped else "Scan complete"
+                    self._recompute_summary_locked()
+                    summary = copy.deepcopy(self._state["summary"])
+                    mode_val = self._state["mode"]
 
-            try:
-                items = self._scan_single_module(mid)
-            except Exception as exc:
-                items = []
-                self.store.log(f"Care Scan error in {mid}: {exc}")
-
-            # Filter out ignored targets
-            filtered = [it for it in items if not self.store.is_ignored(mid, it.get("target", it.get("id", "")))]
-            total_b = sum(int(it.get("bytes", 0)) for it in filtered)
-
-            done_weight += meta["weight"]
-            pct = min(99, int((done_weight / total_weight) * 100))
-
-            with self._lock:
-                self._state["modules"][mid].update({
-                    "status": "done",
-                    "count": len(filtered),
-                    "bytes": total_b,
-                    "bytes_fmt": format_bytes(total_b),
-                    "items": filtered,
+            if summary is not None:
+                self.store.update_config({
+                    "last_scan_at": local_now_str(),
+                    "last_health_score": summary["health_score"],
                 })
-                self._state["progress"] = pct
-                self._recompute_summary_locked()
+                self.store.add_history({
+                    "type": "scan",
+                    "mode": mode_val,
+                    "stopped": was_stopped,
+                    "issues_found": summary["total_issues"],
+                    "clean_bytes": summary["clean_bytes"],
+                    "clean_bytes_fmt": summary["clean_bytes_fmt"],
+                    "health_score": summary["health_score"],
+                    "duration_sec": elapsed,
+                })
+                self.store.log(
+                    f"Care Scan {'stopped' if was_stopped else 'finished'} in {elapsed}s: "
+                    f"{summary['total_issues']} items, {summary['clean_bytes_fmt']} reclaimable, "
+                    f"health={summary['health_score']}"
+                )
 
-        elapsed = round(time.perf_counter() - t0, 2)
-        with self._lock:
-            self._state["progress"] = 100
-            self._state["status"] = "wsScanFinished"
-            self._state["finished_at"] = local_now_str()
-            self._state["duration_sec"] = elapsed
-            self._state["current_module"] = None
-            self._state["current_detail"] = "Scan complete"
-            self._recompute_summary_locked()
-            summary = dict(self._state["summary"])
-
-        self.store.update_config({
-            "last_scan_at": local_now_str(),
-            "last_health_score": summary["health_score"],
-        })
-        self.store.add_history({
-            "type": "scan",
-            "mode": self._state["mode"],
-            "issues_found": summary["total_issues"],
-            "clean_bytes": summary["clean_bytes"],
-            "clean_bytes_fmt": summary["clean_bytes_fmt"],
-            "health_score": summary["health_score"],
-            "duration_sec": elapsed,
-        })
-        self.store.log(
-            f"Care Scan finished in {elapsed}s: {summary['total_issues']} items, "
-            f"{summary['clean_bytes_fmt']} reclaimable, health={summary['health_score']}"
-        )
-
-    def _recompute_summary_locked(self) -> None:
+    def _compute_health_from_modules_locked(self, exclude_fixed: bool = False) -> tuple[int, str, dict[str, Any]]:
         clean_issues = 0
         clean_bytes = 0
         opt_issues = 0
         sec_issues = 0
         for mod in self._state["modules"].values():
-            cnt = mod["count"]
+            items = [it for it in mod["items"] if not (exclude_fixed and it.get("fixed"))]
+            cnt = len(items)
+            b = sum(int(it.get("bytes", 0)) for it in items)
             if mod["group"] == "clean":
                 clean_issues += cnt
-                clean_bytes += mod["bytes"]
+                clean_bytes += b
             elif mod["group"] == "optimize":
                 opt_issues += cnt
             else:
                 sec_issues += cnt
         total = clean_issues + opt_issues + sec_issues
-        # Health score heuristic: deduct based on severity
-        penalty = min(35, clean_issues // 15 + (10 if clean_bytes > 200 * 1024 * 1024 else 4 if clean_bytes > 20 * 1024 * 1024 else 0))
+        penalty = min(
+            35,
+            clean_issues // 15
+            + (10 if clean_bytes > 200 * 1024 * 1024 else 4 if clean_bytes > 20 * 1024 * 1024 else 0),
+        )
         penalty += min(25, opt_issues * 4)
         penalty += min(40, sec_issues * 12)
         score = max(15, 100 - penalty)
         label = "GOOD" if score >= 80 else ("FAIR" if score >= 55 else "AT RISK")
-        self._state["summary"] = {
+        counts = {
             "total_issues": total,
             "clean_issues": clean_issues,
             "clean_bytes": clean_bytes,
@@ -294,6 +345,11 @@ class CareEngine:
             "health_score": score,
             "health_label": label,
         }
+        return score, label, counts
+
+    def _recompute_summary_locked(self) -> None:
+        _, _, summary = self._compute_health_from_modules_locked(exclude_fixed=False)
+        self._state["summary"] = summary
 
     # --- Individual Scanners ---
 
@@ -327,22 +383,26 @@ class CareEngine:
     def _scan_junk_files(self) -> list[dict[str, Any]]:
         cfg = self.store.get_config()
         keep_days = int(cfg.get("temp_keep_days", 1))
-        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
-        temp_dir = Path(os.environ.get("TEMP", ""))
-        win_dir = Path(os.environ.get("WINDIR", r"C:\Windows"))
+        local_app = _env_path("LOCALAPPDATA")
+        temp_dir = _env_path("TEMP")
+        win_dir = _env_path("WINDIR", r"C:\Windows")
 
-        locations = [
-            ("User Temporary Files", temp_dir, keep_days),
-            ("Windows Temporary Files", win_dir / "Temp", keep_days),
-            ("Crash Dumps", local_app / "CrashDumps", keep_days),
-            ("Windows Error Reporting", local_app / "Microsoft" / "Windows" / "WER", 0),
-            ("Thumbnail & Icon Cache", local_app / "Microsoft" / "Windows" / "Explorer", 0),
-            ("DirectX Shader Cache", local_app / "D3DSCache", 0),
-        ]
+        locations: list[tuple[str, Path, int]] = []
+        if temp_dir:
+            locations.append(("User Temporary Files", temp_dir, keep_days))
+        if win_dir:
+            locations.append(("Windows Temporary Files", win_dir / "Temp", keep_days))
+        if local_app:
+            locations.extend([
+                ("Crash Dumps", local_app / "CrashDumps", keep_days),
+                ("Windows Error Reporting", local_app / "Microsoft" / "Windows" / "WER", 0),
+                ("Thumbnail & Icon Cache", local_app / "Microsoft" / "Windows" / "Explorer", 0),
+                ("DirectX Shader Cache", local_app / "D3DSCache", 0),
+            ])
 
         results: list[dict[str, Any]] = []
         for label, path, age in locations:
-            if not path or not path.exists():
+            if not path.exists():
                 continue
             files = _scan_dir_files(path, min_age_days=age, max_files=250)
             if not files:
@@ -367,23 +427,26 @@ class CareEngine:
         return results
 
     def _scan_privacy_traces(self) -> list[dict[str, Any]]:
-        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
-        roaming = Path(os.environ.get("APPDATA", ""))
-        browser_caches = [
-            ("Microsoft Edge Cache", local_app / "Microsoft" / "Edge" / "User Data" / "Default" / "Cache" / "Cache_Data"),
-            ("Microsoft Edge Code Cache", local_app / "Microsoft" / "Edge" / "User Data" / "Default" / "Code Cache"),
-            ("Google Chrome Cache", local_app / "Google" / "Chrome" / "User Data" / "Default" / "Cache" / "Cache_Data"),
-            ("Google Chrome Code Cache", local_app / "Google" / "Chrome" / "User Data" / "Default" / "Code Cache"),
-            ("Brave Browser Cache", local_app / "BraveSoftware" / "Brave-Browser" / "User Data" / "Default" / "Cache" / "Cache_Data"),
-            ("Windows Recent Items", roaming / "Microsoft" / "Windows" / "Recent"),
-        ]
-        # Firefox profiles
-        ff_root = local_app / "Mozilla" / "Firefox" / "Profiles"
-        if ff_root.exists():
-            for prof in ff_root.iterdir():
-                c2 = prof / "cache2" / "entries"
-                if c2.exists():
-                    browser_caches.append((f"Firefox Cache ({prof.name})", c2))
+        local_app = _env_path("LOCALAPPDATA")
+        roaming = _env_path("APPDATA")
+        browser_caches: list[tuple[str, Path]] = []
+
+        if local_app:
+            browser_caches.extend([
+                ("Microsoft Edge Cache", local_app / "Microsoft" / "Edge" / "User Data" / "Default" / "Cache" / "Cache_Data"),
+                ("Microsoft Edge Code Cache", local_app / "Microsoft" / "Edge" / "User Data" / "Default" / "Code Cache"),
+                ("Google Chrome Cache", local_app / "Google" / "Chrome" / "User Data" / "Default" / "Cache" / "Cache_Data"),
+                ("Google Chrome Code Cache", local_app / "Google" / "Chrome" / "User Data" / "Default" / "Code Cache"),
+                ("Brave Browser Cache", local_app / "BraveSoftware" / "Brave-Browser" / "User Data" / "Default" / "Cache" / "Cache_Data"),
+            ])
+            ff_root = local_app / "Mozilla" / "Firefox" / "Profiles"
+            if ff_root.exists():
+                for prof in ff_root.iterdir():
+                    c2 = prof / "cache2" / "entries"
+                    if c2.exists():
+                        browser_caches.append((f"Firefox Cache ({prof.name})", c2))
+        if roaming:
+            browser_caches.append(("Windows Recent Items", roaming / "Microsoft" / "Windows" / "Recent"))
 
         results: list[dict[str, Any]] = []
         for label, path in browser_caches:
@@ -411,26 +474,11 @@ class CareEngine:
 
     def _scan_invalid_shortcuts(self) -> list[dict[str, Any]]:
         """Scan Desktop & Start Menu .lnk files for missing targets (mirrors LinkScan @ 0x800700)."""
-        user_prof = Path(os.environ.get("USERPROFILE", ""))
-        roaming = Path(os.environ.get("APPDATA", ""))
-        scan_roots = [
-            user_prof / "Desktop",
-            roaming / "Microsoft" / "Windows" / "Start Menu" / "Programs",
-        ]
-        lnk_files: list[str] = []
-        for root in scan_roots:
-            if not root.exists():
-                continue
-            for p in root.rglob("*.lnk"):
-                lnk_files.append(str(p))
-                if len(lnk_files) >= 150:
-                    break
-        if not lnk_files:
-            return []
-
         ps = r"""
 $ws = New-Object -ComObject WScript.Shell
-$roots = @("$env:USERPROFILE\Desktop", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs")
+$roots = @()
+if ($env:USERPROFILE) { $roots += "$env:USERPROFILE\Desktop" }
+if ($env:APPDATA) { $roots += "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" }
 $broken = @()
 foreach ($r in $roots) {
   if (Test-Path $r) {
@@ -475,9 +523,8 @@ $broken | ConvertTo-Json -Compress
         return results
 
     def _scan_registry_entries(self) -> list[dict[str, Any]]:
-        """Safely scan HKCU MUI Cache and App Paths for orphaned non-existent executables (mirrors RegScan @ 0x8007fc)."""
+        """Safely scan HKCU MUI Cache and AppCompat Store for orphaned non-existent executables."""
         results: list[dict[str, Any]] = []
-        # 1. HKCU MUI Cache (completely safe user-level cache)
         mui_subkey = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache"
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, mui_subkey, 0, winreg.KEY_READ) as k:
@@ -509,7 +556,6 @@ $broken | ConvertTo-Json -Compress
         except OSError:
             pass
 
-        # 2. HKCU AppCompatFlags Compatibility Assistant Store (non-existent executables)
         compat_subkey = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store"
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, compat_subkey, 0, winreg.KEY_READ) as k:
@@ -527,7 +573,7 @@ $broken | ConvertTo-Json -Compress
                             "name": f"AppCompat Store: {os.path.basename(name)}",
                             "target": f"HKCU\\{compat_subkey}\\{name}",
                             "detail": f"Missing application: {name}",
-                            "recommendation": "Clean orphaned AppCompat entry",
+                            "recommendation": "Clean orphaned AppCompat entry (REG_BINARY backed up in Rescue Center)",
                             "bytes": 0,
                             "bytes_fmt": "—",
                             "selected": True,
@@ -680,7 +726,7 @@ $broken | ConvertTo-Json -Compress
                         "recommendation": "Review or disable in Speed Up → Startup Optimizer",
                         "bytes": 0,
                         "bytes_fmt": "—",
-                        "selected": False,  # User should explicitly opt in to disable startup items
+                        "selected": False,
                         "fixable": True,
                         "action": "delete_reg_value",
                         "hive": "HKCU",
@@ -729,12 +775,7 @@ $broken | ConvertTo-Json -Compress
                 "action": "advisory",
             }]
         items = [data] if isinstance(data, dict) else data
-        active = False
-        for av in items:
-            state = int(av.get("productState", 0))
-            # Bitmask 0x1000..0x1FFF in byte 1 indicates enabled/active real-time scanner
-            if ((state >> 12) & 0xF) == 1:
-                active = True
+        active = any(((int(av.get("productState", 0)) >> 12) & 0xF) == 1 for av in items)
         if not active:
             names = ", ".join(str(a.get("displayName", "Unknown")) for a in items)
             return [{
@@ -760,8 +801,7 @@ $broken | ConvertTo-Json -Compress
         profiles = [data] if isinstance(data, dict) else data
         results: list[dict[str, Any]] = []
         for prof in profiles:
-            enabled = prof.get("Enabled")
-            if enabled in (False, 0, "False"):
+            if prof.get("Enabled") in (False, 0, "False"):
                 pname = prof.get("Name", "Unknown")
                 results.append({
                     "id": f"fw_{pname.lower()}",
@@ -779,9 +819,8 @@ $broken | ConvertTo-Json -Compress
         return results
 
     def _scan_security_reinforce(self) -> list[dict[str, Any]]:
-        """Audit RemoteRegistry, LimitBlankPasswordUse, AutoShareWks, UAC (ASC.exe @ 0x9029f0..0x902d48)."""
+        """Audit RemoteRegistry, LimitBlankPasswordUse, UAC (ASC.exe @ 0x9029f0..0x902d48)."""
         results: list[dict[str, Any]] = []
-        # 1. RemoteRegistry Start (4 = Disabled)
         ex, val, _ = _read_reg(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\RemoteRegistry", "Start")
         if ex and val != 4:
             results.append({
@@ -804,7 +843,6 @@ $broken | ConvertTo-Json -Compress
                 "new_value": 4,
             })
 
-        # 2. LimitBlankPasswordUse (1 = Enforced)
         ex, val, _ = _read_reg(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Lsa", "LimitBlankPasswordUse")
         if not ex or val != 1:
             results.append({
@@ -827,7 +865,6 @@ $broken | ConvertTo-Json -Compress
                 "new_value": 1,
             })
 
-        # 3. UAC EnableLUA
         ex, val, _ = _read_reg(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA")
         if ex and val != 1:
             results.append({
@@ -847,7 +884,6 @@ $broken | ConvertTo-Json -Compress
         return results
 
     def _scan_memory_and_temp_procs(self) -> list[dict[str, Any]]:
-        """Check memory pressure for RAM release recommendation (mirrors MemScan @ 0x8027c0)."""
         mem = get_memory_status()
         results: list[dict[str, Any]] = []
         if mem["load_pct"] >= 60:
@@ -872,184 +908,226 @@ $broken | ConvertTo-Json -Compress
         with self._lock:
             if self._state["status"] != "wsScanFinished":
                 return {"ok": False, "error": "Run a Care scan before fixing."}
-            self._cancel_event.clear()
+            self._run_id += 1
+            run_id = self._run_id
+            cancel_event = threading.Event()
+            self._cancel_event = cancel_event
             self._state["status"] = "wsFixing"
             self._state["progress"] = 0
             self._state["current_detail"] = "Preparing Rescue Center backup..."
+            self._state["fix_result"] = None
+            snap = copy.deepcopy(self._state)
 
         id_set = set(selected_item_ids) if selected_item_ids is not None else None
-        self._worker = threading.Thread(target=self._run_fix_worker, args=(id_set,), daemon=True)
+        self._worker = threading.Thread(
+            target=self._run_fix_worker,
+            args=(run_id, cancel_event, id_set),
+            daemon=True,
+        )
         self._worker.start()
-        return {"ok": True, "state": self.get_state()}
+        return {"ok": True, "state": snap}
 
-    def _run_fix_worker(self, id_set: set[str] | None) -> None:
+    def _run_fix_worker(self, run_id: int, cancel_event: threading.Event, id_set: set[str] | None) -> None:
         t0 = time.perf_counter()
         cfg = self.store.get_config()
         use_dod = bool(cfg.get("secure_delete_dod", False))
 
         items_to_fix: list[dict[str, Any]] = []
         with self._lock:
+            if self._run_id != run_id:
+                return
             for mod in self._state["modules"].values():
                 for it in mod["items"]:
                     if not it.get("fixable"):
                         continue
+                    if self.store.is_ignored(it.get("module", ""), it.get("target", "")):
+                        continue
                     if id_set is not None:
                         if it["id"] in id_set:
-                            items_to_fix.append(it)
+                            items_to_fix.append(copy.deepcopy(it))
                     elif it.get("selected"):
-                        items_to_fix.append(it)
+                        items_to_fix.append(copy.deepcopy(it))
 
         backup_actions: list[dict[str, Any]] = []
+        fixed_ids: set[str] = set()
         fixed_clean = 0
         fixed_opt = 0
         fixed_sec = 0
         bytes_freed = 0
         ram_freed = 0
         skipped: list[str] = []
+        was_stopped = False
 
         total = max(1, len(items_to_fix))
 
-        for idx, it in enumerate(items_to_fix):
-            if self._cancel_event.is_set():
-                break
-            with self._lock:
-                self._state["current_detail"] = f"Fixing: {it['name']}"
-                self._state["progress"] = int((idx / total) * 100)
+        try:
+            for idx, it in enumerate(items_to_fix):
+                if cancel_event.is_set():
+                    was_stopped = True
+                    break
+                with self._lock:
+                    if self._run_id != run_id:
+                        return
+                    self._state["current_detail"] = f"Fixing: {it['name']}"
+                    self._state["progress"] = int((idx / total) * 100)
 
-            act = it.get("action")
-            try:
-                if act == "delete_files":
-                    freed_here = 0
-                    deleted_here = 0
-                    for fp in it.get("file_paths", []):
-                        if not os.path.exists(fp):
-                            continue
-                        try:
-                            sz = os.path.getsize(fp)
-                            if use_dod:
-                                res = secure_shred_dod(fp)
-                                if res.get("ok"):
+                act = it.get("action")
+                try:
+                    if act == "delete_files":
+                        freed_here = 0
+                        deleted_here = 0
+                        for fp in it.get("file_paths", []):
+                            if cancel_event.is_set():
+                                was_stopped = True
+                                break
+                            if not os.path.exists(fp):
+                                continue
+                            try:
+                                sz = os.path.getsize(fp)
+                                if use_dod:
+                                    res = secure_shred_dod(fp, allow_windows_temp=True)
+                                    if res.get("ok"):
+                                        freed_here += sz
+                                        deleted_here += 1
+                                else:
+                                    os.remove(fp)
                                     freed_here += sz
                                     deleted_here += 1
+                            except OSError:
+                                continue
+                        if deleted_here > 0:
+                            fixed_clean += deleted_here
+                            bytes_freed += freed_here
+                            fixed_ids.add(it["id"])
+                        elif not was_stopped:
+                            skipped.append(f"{it['name']} (files in use)")
+                    elif act == "recycle_file":
+                        sz = int(it.get("bytes", 0))
+                        if send_to_recycle_bin(it["target"]):
+                            fixed_clean += 1
+                            bytes_freed += sz
+                            fixed_ids.add(it["id"])
+                        else:
+                            skipped.append(f"{it['name']} (could not recycle)")
+                    elif act == "delete_reg_value":
+                        hive = winreg.HKEY_CURRENT_USER if it["hive"] == "HKCU" else winreg.HKEY_LOCAL_MACHINE
+                        ex, old_val, old_type = _read_reg(hive, it["subkey"], it["value_name"])
+                        if ex:
+                            with winreg.OpenKey(hive, it["subkey"], 0, winreg.KEY_SET_VALUE) as k:
+                                winreg.DeleteValue(k, it["value_name"])
+                            # Record Rescue backup ONLY after deletion succeeds
+                            backup_actions.append({
+                                "kind": "registry_value",
+                                "label": it["name"],
+                                "hive": it["hive"],
+                                "subkey": it["subkey"],
+                                "name": it["value_name"],
+                                "existed": True,
+                                "old_value": old_val,
+                                "reg_type": old_type,
+                            })
+                            if it["module"] == "registry":
+                                fixed_clean += 1
                             else:
-                                os.remove(fp)
-                                freed_here += sz
-                                deleted_here += 1
-                        except OSError:
-                            continue
-                    if deleted_here > 0:
-                        fixed_clean += deleted_here
-                        bytes_freed += freed_here
-                        it["fixed"] = True
-                    else:
-                        skipped.append(f"{it['name']} (files in use)")
-                elif act == "recycle_file":
-                    sz = int(it.get("bytes", 0))
-                    if send_to_recycle_bin(it["target"]):
-                        fixed_clean += 1
-                        bytes_freed += sz
-                        it["fixed"] = True
-                    else:
-                        skipped.append(f"{it['name']} (could not recycle)")
-                elif act == "delete_reg_value":
-                    hive = winreg.HKEY_CURRENT_USER if it["hive"] == "HKCU" else winreg.HKEY_LOCAL_MACHINE
-                    ex, old_val, old_type = _read_reg(hive, it["subkey"], it["value_name"])
-                    if ex:
+                                fixed_opt += 1
+                            fixed_ids.add(it["id"])
+                    elif act == "set_reg_value":
+                        hive = winreg.HKEY_CURRENT_USER if it["hive"] == "HKCU" else winreg.HKEY_LOCAL_MACHINE
+                        ex, old_val, old_type = _read_reg(hive, it["subkey"], it["value_name"])
+                        with winreg.CreateKeyEx(hive, it["subkey"], 0, winreg.KEY_SET_VALUE) as k:
+                            winreg.SetValueEx(k, it["value_name"], 0, it["reg_type"], it["new_value"])
+                        # Record Rescue backup ONLY after write succeeds
                         backup_actions.append({
                             "kind": "registry_value",
                             "label": it["name"],
                             "hive": it["hive"],
                             "subkey": it["subkey"],
                             "name": it["value_name"],
-                            "existed": True,
+                            "existed": ex,
                             "old_value": old_val,
-                            "reg_type": old_type,
+                            "reg_type": old_type if ex else it["reg_type"],
                         })
-                        with winreg.OpenKey(hive, it["subkey"], 0, winreg.KEY_SET_VALUE) as k:
-                            winreg.DeleteValue(k, it["value_name"])
-                        if it["module"] in ("registry",):
-                            fixed_clean += 1
+                        if it["module"] == "reinforce":
+                            fixed_sec += 1
                         else:
                             fixed_opt += 1
-                        it["fixed"] = True
-                elif act == "set_reg_value":
-                    hive = winreg.HKEY_CURRENT_USER if it["hive"] == "HKCU" else winreg.HKEY_LOCAL_MACHINE
-                    ex, old_val, old_type = _read_reg(hive, it["subkey"], it["value_name"])
-                    backup_actions.append({
-                        "kind": "registry_value",
-                        "label": it["name"],
-                        "hive": it["hive"],
-                        "subkey": it["subkey"],
-                        "name": it["value_name"],
-                        "existed": ex,
-                        "old_value": old_val,
-                        "reg_type": old_type if ex else it["reg_type"],
-                    })
-                    with winreg.CreateKeyEx(hive, it["subkey"], 0, winreg.KEY_SET_VALUE) as k:
-                        winreg.SetValueEx(k, it["value_name"], 0, it["reg_type"], it["new_value"])
-                    if it["module"] == "reinforce":
-                        fixed_sec += 1
-                    else:
+                        fixed_ids.add(it["id"])
+                    elif act == "clean_ram":
+                        res = clean_ram_working_sets()
+                        ram_freed += int(res.get("released_bytes", 0))
                         fixed_opt += 1
-                    it["fixed"] = True
-                elif act == "clean_ram":
-                    res = clean_ram_working_sets()
-                    ram_freed += int(res.get("released_bytes", 0))
-                    fixed_opt += 1
-                    it["fixed"] = True
-            except PermissionError:
-                skipped.append(f"{it['name']} (Administrator privileges required)")
-            except Exception as exc:
-                skipped.append(f"{it['name']} ({exc})")
+                        fixed_ids.add(it["id"])
+                except PermissionError:
+                    skipped.append(f"{it['name']} (Administrator privileges required)")
+                except Exception as exc:
+                    skipped.append(f"{it['name']} ({exc})")
+        except Exception as exc:
+            self.store.log(f"Care Fix fatal worker error: {exc}")
+            skipped.append(f"Unexpected error: {exc}")
+        finally:
+            snap_id = None
+            if backup_actions:
+                try:
+                    snap = self.store.create_rescue_snapshot(
+                        title=f"Care Fix ({len(backup_actions)} registry/system settings)",
+                        category="Care Fix",
+                        actions=backup_actions,
+                    )
+                    snap_id = snap["id"]
+                except Exception as exc:
+                    self.store.log(f"Rescue snapshot error: {exc}")
+                    skipped.append(f"Rescue backup warning: {exc}")
 
-        snap_id = None
-        if backup_actions:
-            snap = self.store.create_rescue_snapshot(
-                title=f"Care Fix ({len(backup_actions)} registry/system settings)",
-                category="Care Fix",
-                actions=backup_actions,
-            )
-            snap_id = snap["id"]
+            elapsed = round(time.perf_counter() - t0, 2)
+            total_fixed = fixed_clean + fixed_opt + fixed_sec
 
-        elapsed = round(time.perf_counter() - t0, 2)
-        total_fixed = fixed_clean + fixed_opt + fixed_sec
-        fix_summary = {
-            "total_fixed": total_fixed,
-            "fixed_clean": fixed_clean,
-            "fixed_optimize": fixed_opt,
-            "fixed_security": fixed_sec,
-            "bytes_freed": bytes_freed,
-            "bytes_freed_fmt": format_bytes(bytes_freed),
-            "ram_freed_bytes": ram_freed,
-            "ram_freed_fmt": format_bytes(ram_freed),
-            "skipped": skipped,
-            "rescue_snapshot_id": snap_id,
-            "duration_sec": elapsed,
-            "health_score": min(100, 88 + (12 if len(skipped) == 0 else 4)),
-            "health_label": "GOOD",
-        }
+            fix_summary = None
+            with self._lock:
+                if self._run_id == run_id:
+                    for mod in self._state["modules"].values():
+                        for orig_it in mod["items"]:
+                            if orig_it["id"] in fixed_ids:
+                                orig_it["fixed"] = True
+                    post_score, post_label, _ = self._compute_health_from_modules_locked(exclude_fixed=True)
+                    fix_summary = {
+                        "stopped": was_stopped,
+                        "total_fixed": total_fixed,
+                        "fixed_clean": fixed_clean,
+                        "fixed_optimize": fixed_opt,
+                        "fixed_security": fixed_sec,
+                        "bytes_freed": bytes_freed,
+                        "bytes_freed_fmt": format_bytes(bytes_freed),
+                        "ram_freed_bytes": ram_freed,
+                        "ram_freed_fmt": format_bytes(ram_freed),
+                        "skipped": skipped,
+                        "rescue_snapshot_id": snap_id,
+                        "duration_sec": elapsed,
+                        "health_score": post_score,
+                        "health_label": post_label,
+                    }
+                    self._state["progress"] = 100
+                    self._state["status"] = "wsFixed"
+                    self._state["current_detail"] = "Fix stopped by user" if was_stopped else "Fix completed!"
+                    self._state["fix_result"] = fix_summary
+                    self._state["summary"]["health_score"] = post_score
+                    self._state["summary"]["health_label"] = post_label
 
-        with self._lock:
-            self._state["progress"] = 100
-            self._state["status"] = "wsFixed"
-            self._state["current_detail"] = "Fix completed!"
-            self._state["fix_result"] = fix_summary
-            self._state["summary"]["health_score"] = fix_summary["health_score"]
-            self._state["summary"]["health_label"] = "GOOD"
-
-        self.store.update_config({
-            "last_fix_at": local_now_str(),
-            "last_health_score": fix_summary["health_score"],
-        })
-        self.store.add_history({
-            "type": "fix",
-            "total_fixed": total_fixed,
-            "bytes_freed": bytes_freed,
-            "bytes_freed_fmt": format_bytes(bytes_freed),
-            "rescue_snapshot_id": snap_id,
-            "duration_sec": elapsed,
-        })
-        self.store.log(
-            f"Care Fix complete in {elapsed}s: fixed={total_fixed}, freed={format_bytes(bytes_freed)}, "
-            f"skipped={len(skipped)}, rescue={snap_id}"
-        )
+            if fix_summary is not None:
+                self.store.update_config({
+                    "last_fix_at": local_now_str(),
+                    "last_health_score": fix_summary["health_score"],
+                })
+                self.store.add_history({
+                    "type": "fix",
+                    "stopped": was_stopped,
+                    "total_fixed": total_fixed,
+                    "bytes_freed": bytes_freed,
+                    "bytes_freed_fmt": format_bytes(bytes_freed),
+                    "rescue_snapshot_id": snap_id,
+                    "duration_sec": elapsed,
+                })
+                self.store.log(
+                    f"Care Fix {'stopped' if was_stopped else 'complete'} in {elapsed}s: "
+                    f"fixed={total_fixed}, freed={format_bytes(bytes_freed)}, "
+                    f"skipped={len(skipped)}, rescue={snap_id}"
+                )

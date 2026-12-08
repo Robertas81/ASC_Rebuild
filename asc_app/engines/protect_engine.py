@@ -117,7 +117,6 @@ class ProtectEngine:
         self.store = store
 
     def get_status(self) -> dict[str, Any]:
-        # 1. Antivirus from root\SecurityCenter2
         av_raw = run_powershell_json(
             r"Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction SilentlyContinue | Select-Object displayName, productState | ConvertTo-Json -Compress",
             timeout=8,
@@ -136,7 +135,6 @@ class ProtectEngine:
                     "raw_state": hex(st),
                 })
 
-        # 2. Firewall profiles
         fw_raw = run_powershell_json(
             r"Get-NetFirewallProfile -ErrorAction SilentlyContinue | Select-Object Name, Enabled | ConvertTo-Json -Compress",
             timeout=8,
@@ -150,10 +148,7 @@ class ProtectEngine:
                     "enabled": bool(r.get("Enabled") in (True, 1, "True")),
                 })
 
-        # 3. Security Reinforce audit
         reinforce = self.audit_reinforce()
-
-        # 4. Browsers privacy status
         browsers = self.inspect_browsers()
 
         av_ok = any(a["enabled"] for a in av_list)
@@ -234,35 +229,45 @@ class ProtectEngine:
         }
 
     def inspect_browsers(self) -> list[dict[str, Any]]:
-        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+        raw_local = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if not raw_local:
+            return []
+        local_app = Path(raw_local)
+        if not local_app.exists():
+            return []
+
         running = set(get_running_browsers())
-        candidates = [
-            ("Microsoft Edge", local_app / "Microsoft" / "Edge" / "User Data" / "Default" / "Cache" / "Cache_Data"),
-            ("Google Chrome", local_app / "Google" / "Chrome" / "User Data" / "Default" / "Cache" / "Cache_Data"),
-            ("Brave", local_app / "BraveSoftware" / "Brave-Browser" / "User Data" / "Default" / "Cache" / "Cache_Data"),
-            ("Opera", local_app / "Opera Software" / "Opera Stable" / "Cache"),
+        candidates: list[tuple[str, str, list[Path]]] = [
+            ("Microsoft Edge", "Microsoft Edge", [local_app / "Microsoft" / "Edge" / "User Data" / "Default" / "Cache" / "Cache_Data"]),
+            ("Google Chrome", "Google Chrome", [local_app / "Google" / "Chrome" / "User Data" / "Default" / "Cache" / "Cache_Data"]),
+            ("Brave", "Brave", [local_app / "BraveSoftware" / "Brave-Browser" / "User Data" / "Default" / "Cache" / "Cache_Data"]),
+            ("Opera", "Opera", [local_app / "Opera Software" / "Opera Stable" / "Cache"]),
         ]
         ff_root = local_app / "Mozilla" / "Firefox" / "Profiles"
         if ff_root.exists():
-            for prof in ff_root.iterdir():
-                c2 = prof / "cache2" / "entries"
-                if c2.exists():
-                    candidates.append(("Mozilla Firefox", c2))
-                    break
+            ff_caches = [prof / "cache2" / "entries" for prof in ff_root.iterdir() if (prof / "cache2" / "entries").exists()]
+            if ff_caches:
+                candidates.append(("Mozilla Firefox", "Mozilla Firefox", ff_caches))
 
         rows: list[dict[str, Any]] = []
-        for name, cache_dir in candidates:
-            if not cache_dir.parent.exists():
+        for name, running_key, cache_dirs in candidates:
+            existing_parents = [c for c in cache_dirs if c.parent.exists()]
+            if not existing_parents:
                 continue
-            cnt, sz = _dir_stats(cache_dir)
+            total_cnt = 0
+            total_sz = 0
+            for cdir in existing_parents:
+                cnt, sz = _dir_stats(cdir)
+                total_cnt += cnt
+                total_sz += sz
             rows.append({
                 "name": name,
                 "installed": True,
-                "running": name in running,
-                "cache_path": str(cache_dir),
-                "trace_count": cnt,
-                "cache_bytes": sz,
-                "cache_fmt": format_bytes(sz),
+                "running": running_key in running,
+                "cache_paths": [str(c) for c in existing_parents],
+                "trace_count": total_cnt,
+                "cache_bytes": total_sz,
+                "cache_fmt": format_bytes(total_sz),
             })
         return rows
 
@@ -273,14 +278,18 @@ class ProtectEngine:
             return {"ok": False, "error": "Browser profile not found"}
         if target["running"]:
             return {"ok": False, "error": f"{target['name']} is currently running. Close it first to sweep completely."}
-        cache_dir = Path(target["cache_path"])
         deleted = 0
         freed = 0
-        if cache_dir.exists():
+        for cp in target.get("cache_paths", []):
+            cache_dir = Path(cp)
+            if not cache_dir.exists():
+                continue
             for root, _, files in os.walk(cache_dir):
                 for fn in files:
                     fp = os.path.join(root, fn)
                     try:
+                        if os.path.islink(fp):
+                            continue
                         sz = os.path.getsize(fp)
                         os.remove(fp)
                         deleted += 1
@@ -291,7 +300,7 @@ class ProtectEngine:
         return {"ok": True, "browser": target["name"], "deleted": deleted, "freed_fmt": format_bytes(freed)}
 
     def shred_file(self, path: str) -> dict[str, Any]:
-        res = secure_shred_dod(path)
+        res = secure_shred_dod(path, allow_windows_temp=False)
         if res.get("ok"):
             self.store.log(f"File Shredder (DoD 5220.22-M 3-pass): shredded {path} ({format_bytes(res.get('bytes_shredded', 0))})")
         return res

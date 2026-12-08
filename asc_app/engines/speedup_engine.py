@@ -3,13 +3,14 @@
 Grounded in ASC.exe Ghidra findings:
 - PowerConfig.dll power plan switching (0x962e84)
 - psapi.dll!EmptyWorkingSet RAM cleaner (0x586f20)
-- Startup Optimizer registry/folder enumeration + impact classification (startupBlack.db/White.db)
+- Startup Optimizer registry/folder enumeration + WOW6432Node Run32 support
 - Deep Optimization Windows UI / NTFS / TCP-IP parameters (M_SysOptimization)
 """
 
 from __future__ import annotations
 
 import os
+import threading
 import winreg
 from pathlib import Path
 from typing import Any
@@ -17,13 +18,11 @@ from typing import Any
 from ..config_store import PortableStore
 from ..win_native import (
     clean_ram_working_sets,
-    format_bytes,
     get_memory_status,
     get_power_plans,
     set_power_plan,
 )
 
-# Well-known Windows power scheme GUIDs
 POWER_SCHEMES = {
     "work": "381b4222-f694-41f0-9685-ff5bb260df2e",      # Balanced
     "game": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",      # High Performance
@@ -142,7 +141,7 @@ def _read_reg(hive_name: str, subkey: str, name: str) -> tuple[bool, Any, int | 
 class SpeedUpEngine:
     def __init__(self, store: PortableStore) -> None:
         self.store = store
-        self._last_power_guid: str | None = None
+        self._lock = threading.Lock()
         self._last_boost_stats: dict[str, Any] = {}
 
     def get_overview(self) -> dict[str, Any]:
@@ -156,7 +155,7 @@ class SpeedUpEngine:
         return {
             "turbo_active": bool(cfg.get("turbo_active", False)),
             "turbo_mode": cfg.get("turbo_mode", "work"),
-            "last_boost_stats": self._last_boost_stats,
+            "last_boost_stats": dict(self._last_boost_stats),
             "power_plans": plans,
             "memory": mem,
             "startup_total": len(startup),
@@ -168,44 +167,50 @@ class SpeedUpEngine:
     # --- Turbo Boost ---
     def toggle_turbo_boost(self, enable: bool, mode: str = "work") -> dict[str, Any]:
         mode = mode if mode in POWER_SCHEMES else "work"
-        plans = get_power_plans()
-        cur_guid = plans.get("active_guid")
-        available_guids = {p["guid"].lower(): p["name"] for p in plans.get("plans", [])}
+        with self._lock:
+            cfg = self.store.get_config()
+            plans = get_power_plans()
+            cur_guid = plans.get("active_guid")
+            available_guids = {p["guid"].lower(): p["name"] for p in plans.get("plans", [])}
 
-        if enable:
-            if cur_guid:
-                self._last_power_guid = cur_guid
-            target_guid = POWER_SCHEMES[mode]
-            plan_switched = False
-            plan_note = "Current power plan retained"
-            if target_guid.lower() in available_guids:
-                plan_switched = set_power_plan(target_guid)
-                if plan_switched:
-                    plan_note = f"Switched to {available_guids[target_guid.lower()]}"
-            ram_res = clean_ram_working_sets()
-            if cur_guid and plan_switched:
-                self.store.create_rescue_snapshot(
-                    title=f"Turbo Boost ({mode.title()} Mode)",
-                    category="Turbo Boost",
-                    actions=[{"kind": "power_plan", "label": "Restore previous Power Plan", "old_guid": cur_guid}],
-                )
-            self._last_boost_stats = {
-                "mode": mode,
-                "ram_released_fmt": ram_res["released_fmt"],
-                "ram_released_bytes": ram_res["released_bytes"],
-                "processes_trimmed": ram_res["processes_trimmed"],
-                "plan_note": plan_note,
-            }
-            self.store.update_config({"turbo_active": True, "turbo_mode": mode})
-            self.store.log(f"Turbo Boost ON ({mode}): {ram_res['released_fmt']} RAM released, {plan_note}")
-            return {"ok": True, "turbo_active": True, "mode": mode, "stats": self._last_boost_stats}
-        else:
-            restored_plan = False
-            if self._last_power_guid:
-                restored_plan = set_power_plan(self._last_power_guid)
-            self.store.update_config({"turbo_active": False})
-            self.store.log(f"Turbo Boost OFF (power plan restored={restored_plan})")
-            return {"ok": True, "turbo_active": False, "restored_plan": restored_plan}
+            if enable:
+                prev_guid = cfg.get("last_power_guid") or cur_guid
+                target_guid = POWER_SCHEMES[mode]
+                plan_switched = False
+                plan_note = "Current power plan retained"
+                if target_guid.lower() in available_guids:
+                    plan_switched = set_power_plan(target_guid)
+                    if plan_switched:
+                        plan_note = f"Switched to {available_guids[target_guid.lower()]}"
+                ram_res = clean_ram_working_sets()
+                if cur_guid and plan_switched:
+                    self.store.create_rescue_snapshot(
+                        title=f"Turbo Boost ({mode.title()} Mode)",
+                        category="Turbo Boost",
+                        actions=[{"kind": "power_plan", "label": "Restore previous Power Plan", "old_guid": cur_guid}],
+                    )
+                self._last_boost_stats = {
+                    "mode": mode,
+                    "ram_released_fmt": ram_res["released_fmt"],
+                    "ram_released_bytes": ram_res["released_bytes"],
+                    "processes_trimmed": ram_res["processes_trimmed"],
+                    "plan_note": plan_note,
+                }
+                self.store.update_config({
+                    "turbo_active": True,
+                    "turbo_mode": mode,
+                    "last_power_guid": prev_guid,
+                })
+                self.store.log(f"Turbo Boost ON ({mode}): {ram_res['released_fmt']} RAM released, {plan_note}")
+                return {"ok": True, "turbo_active": True, "mode": mode, "stats": dict(self._last_boost_stats)}
+            else:
+                restored_plan = False
+                saved_guid = cfg.get("last_power_guid")
+                if saved_guid:
+                    restored_plan = set_power_plan(saved_guid)
+                self.store.update_config({"turbo_active": False, "last_power_guid": None})
+                self.store.log(f"Turbo Boost OFF (power plan restored={restored_plan})")
+                return {"ok": True, "turbo_active": False, "restored_plan": restored_plan}
 
     def clean_ram(self) -> dict[str, Any]:
         res = clean_ram_working_sets()
@@ -217,7 +222,7 @@ class SpeedUpEngine:
 
     # --- Startup Optimizer ---
     def _read_startup_approved(self, hive: int, subkey: str) -> dict[str, bool]:
-        """Windows 10/11 StartupApproved\\Run binary state: first byte 0x02/0x06=enabled, 0x03/0x07=disabled."""
+        """Windows 10/11 StartupApproved binary state: byte0 even (0x02/0x06)=enabled, odd (0x03/0x07)=disabled."""
         result: dict[str, bool] = {}
         try:
             with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as k:
@@ -229,7 +234,6 @@ class SpeedUpEngine:
                     except OSError:
                         break
                     if isinstance(val, (bytes, bytearray)) and len(val) >= 1:
-                        # Even values (2, 6) = enabled; odd values (3, 7) = disabled
                         result[name.lower()] = (val[0] % 2 == 0)
         except OSError:
             pass
@@ -245,11 +249,15 @@ class SpeedUpEngine:
             winreg.HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
         )
+        hklm_approved_32 = self._read_startup_approved(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+        )
 
         sources = [
             ("HKCU", winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", hkcu_approved),
             ("HKLM", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", hklm_approved),
-            ("HKLM", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", hklm_approved),
+            ("HKLM", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", hklm_approved_32),
         ]
 
         for hive_name, hive, subkey, approved in sources:
@@ -289,43 +297,65 @@ class SpeedUpEngine:
             except OSError:
                 continue
 
-        # User Startup folder
-        startup_dir = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-        if startup_dir.exists():
-            for p in startup_dir.iterdir():
-                if p.name.lower() == "desktop.ini":
-                    continue
-                items.append({
-                    "id": f"FOLDER|{p}",
-                    "name": p.stem,
-                    "command": str(p),
-                    "location": "Startup Folder",
-                    "hive": "FOLDER",
-                    "subkey": str(startup_dir),
-                    "enabled": True,
-                    "impact": "Medium",
-                    "recommendation": "Optional",
-                    "can_toggle": False,
-                })
+        appdata = (os.environ.get("APPDATA") or "").strip()
+        if appdata:
+            startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+            if startup_dir.exists():
+                for p in startup_dir.iterdir():
+                    if p.name.lower() == "desktop.ini":
+                        continue
+                    items.append({
+                        "id": f"FOLDER|{p}",
+                        "name": p.stem,
+                        "command": str(p),
+                        "location": "Startup Folder",
+                        "hive": "FOLDER",
+                        "subkey": str(startup_dir),
+                        "enabled": True,
+                        "impact": "Medium",
+                        "recommendation": "Optional",
+                        "can_toggle": False,
+                    })
 
         return items
 
     def set_startup_enabled(self, hive_name: str, subkey: str, name: str, enabled: bool) -> dict[str, Any]:
-        """Enable/Disable a Run startup item via Windows StartupApproved\\Run binary flag (non-destructive & reversible!)."""
+        """Enable/Disable a Run startup item via StartupApproved\\Run (or Run32 for WOW6432Node) with Rescue backup."""
+        if not name or not name.strip():
+            return {"ok": False, "error": "Startup item name is required."}
+        if hive_name not in ("HKCU", "HKLM"):
+            return {"ok": False, "error": f"Unsupported startup hive: {hive_name}"}
+
         hive = winreg.HKEY_CURRENT_USER if hive_name == "HKCU" else winreg.HKEY_LOCAL_MACHINE
-        approved_subkey = (
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-            if hive_name == "HKCU"
-            else r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-        )
+        is_wow64 = "wow6432node" in (subkey or "").lower()
+        if hive_name == "HKCU":
+            approved_subkey = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+        elif is_wow64:
+            approved_subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32"
+        else:
+            approved_subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+
         ex, old_val, old_type = _read_reg(hive_name, approved_subkey, name)
         new_bytes = bytes([0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) if enabled else bytes([0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         try:
             with winreg.CreateKeyEx(hive, approved_subkey, 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, name, 0, winreg.REG_BINARY, new_bytes)
-            # Note: Rescue Center JSON serialization converts bytes to list if needed, so only log string-safe values
+            snap = self.store.create_rescue_snapshot(
+                title=f"Startup {'Enabled' if enabled else 'Disabled'}: {name}",
+                category="Startup Optimizer",
+                actions=[{
+                    "kind": "registry_value",
+                    "label": f"StartupApproved: {name}",
+                    "hive": hive_name,
+                    "subkey": approved_subkey,
+                    "name": name,
+                    "existed": ex,
+                    "old_value": old_val,
+                    "reg_type": old_type if ex else winreg.REG_BINARY,
+                }],
+            )
             self.store.log(f"Startup item '{name}' ({hive_name}) set to {'Enabled' if enabled else 'Disabled'}")
-            return {"ok": True, "name": name, "enabled": enabled}
+            return {"ok": True, "name": name, "enabled": enabled, "rescue_snapshot_id": snap["id"]}
         except PermissionError:
             return {"ok": False, "error": "Administrator privileges required to modify HKLM startup items."}
         except Exception as exc:

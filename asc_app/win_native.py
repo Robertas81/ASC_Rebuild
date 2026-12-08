@@ -3,13 +3,12 @@
 Covers:
 - GlobalMemoryStatusEx (RAM telemetry)
 - GetSystemTimes (CPU usage)
-- GetDiskFreeSpaceExW & GetLogicalDriveStringsW (Disk telemetry)
-- iphlpapi.GetIfTable (Network Rx/Tx bytes/sec)
+- GetLogicalDriveStringsW & GetDiskFreeSpaceExW (Multi-drive Disk telemetry)
+- iphlpapi.GetIfTable (Network Rx/Tx octets with transient-error protection)
 - psapi.EmptyWorkingSet (RAM Cleaner, matching ASC.exe @ 0x586f20)
-- SHFileOperationW (Safe deletion to Recycle Bin)
-- ShellExecuteW / explorer /select (Open File Location)
-- Process enumeration & termination
-- Running browser detection (matching ASC.exe @ 0x798468..0x7987f4)
+- SHFileOperationW (Safe deletion to Recycle Bin with explicit x86/x64 packing)
+- Protected system-path & symlink/reparse-point safety guards
+- Process enumeration, termination, and self-excluding running browser detection
 - Power plan get/set (matching PowerConfig.dll)
 """
 
@@ -17,12 +16,17 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
+import json
 import os
+import re
 import subprocess
 import time
 from typing import Any
 
 CREATE_NO_WINDOW = 0x08000000
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 psapi = ctypes.WinDLL("psapi", use_last_error=True)
@@ -54,6 +58,9 @@ class FILETIME(ctypes.Structure):
 
 
 class SHFILEOPSTRUCTW(ctypes.Structure):
+    # Windows SDK uses pshpack1.h on 32-bit x86 only; x64 uses default 8-byte alignment
+    if ctypes.sizeof(ctypes.c_void_p) == 4:
+        _pack_ = 1
     _fields_ = [
         ("hwnd", wintypes.HWND),
         ("wFunc", wintypes.UINT),
@@ -125,7 +132,7 @@ class PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
-# Configure signatures
+# Explicit Win32 signatures (prevents 64-bit pointer/return truncation)
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -138,6 +145,28 @@ kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY
 kernel32.Process32NextW.restype = wintypes.BOOL
 kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 kernel32.TerminateProcess.restype = wintypes.BOOL
+kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+kernel32.GlobalMemoryStatusEx.restype = wintypes.BOOL
+kernel32.GetSystemTimes.argtypes = [
+    ctypes.POINTER(FILETIME),
+    ctypes.POINTER(FILETIME),
+    ctypes.POINTER(FILETIME),
+]
+kernel32.GetSystemTimes.restype = wintypes.BOOL
+kernel32.GetLogicalDriveStringsW.argtypes = [wintypes.DWORD, wintypes.LPWSTR]
+kernel32.GetLogicalDriveStringsW.restype = wintypes.DWORD
+kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetDriveTypeW.restype = wintypes.UINT
+kernel32.GetDiskFreeSpaceExW.argtypes = [
+    wintypes.LPCWSTR,
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+]
+kernel32.GetDiskFreeSpaceExW.restype = wintypes.BOOL
+kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetFileAttributesW.restype = wintypes.DWORD
+
 psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
 psapi.EmptyWorkingSet.restype = wintypes.BOOL
 psapi.GetProcessMemoryInfo.argtypes = [
@@ -146,6 +175,14 @@ psapi.GetProcessMemoryInfo.argtypes = [
     wintypes.DWORD,
 ]
 psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+shell32.IsUserAnAdmin.argtypes = []
+shell32.IsUserAnAdmin.restype = wintypes.BOOL
+shell32.SHFileOperationW.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
+shell32.SHFileOperationW.restype = ctypes.c_int
+
+iphlpapi.GetIfTable.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL]
+iphlpapi.GetIfTable.restype = wintypes.DWORD
 
 
 def is_admin() -> bool:
@@ -162,6 +199,54 @@ def format_bytes(num_bytes: int | float) -> str:
             return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
         val /= 1024.0
     return f"{val:.1f} TB"
+
+
+def _is_reparse_point(path: str) -> bool:
+    attrs = kernel32.GetFileAttributesW(path)
+    if attrs == INVALID_FILE_ATTRIBUTES:
+        return False
+    return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def is_protected_system_path(path: str, allow_windows_temp: bool = False) -> tuple[bool, str]:
+    """Validate whether a target path is unsafe to delete or shred.
+
+    Blocks empty paths, UNC/device paths, drive roots, symlinks/reparse points,
+    and Windows/Program Files/ProgramData trees (optionally permitting %WINDIR%\\Temp).
+    """
+    if not path or not path.strip():
+        return True, "Empty file path"
+    raw = path.strip()
+    if raw.startswith("\\\\"):
+        return True, "UNC and Win32 device paths are not permitted"
+    if os.path.islink(raw) or _is_reparse_point(raw):
+        return True, "Symlinks and junction/reparse points are not permitted"
+
+    real = os.path.normcase(os.path.realpath(raw))
+    if real.startswith("\\\\"):
+        return True, "Resolved path points to a UNC or device location"
+
+    # Reject drive root (e.g. C:\)
+    drive, tail = os.path.splitdrive(real)
+    if not drive or tail in ("", "\\", "/"):
+        return True, "Drive root paths cannot be modified"
+
+    windir = os.path.normcase(os.path.realpath(os.environ.get("WINDIR") or r"C:\Windows"))
+    win_temp = os.path.normcase(os.path.join(windir, "Temp"))
+    if allow_windows_temp and (real.startswith(win_temp + os.sep)):
+        return False, ""
+
+    protected_roots = [windir]
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            protected_roots.append(os.path.normcase(os.path.realpath(val)))
+
+    for root in protected_roots:
+        if real == root or real.startswith(root + os.sep):
+            return True, f"Refusing to modify files inside protected system directory: {root}"
+
+    return False, ""
 
 
 def get_memory_status() -> dict[str, Any]:
@@ -193,9 +278,18 @@ def get_system_cpu_times() -> tuple[int, int, int]:
 
 
 def get_logical_drives() -> list[dict[str, Any]]:
-    buf = ctypes.create_unicode_buffer(256)
-    length = kernel32.GetLogicalDriveStringsW(255, buf)
-    drives_raw = buf.value[:length].split("\x00")
+    """Enumerate all fixed and removable Windows drives via GetLogicalDriveStringsW."""
+    buf_len = 256
+    buf = ctypes.create_unicode_buffer(buf_len)
+    length = kernel32.GetLogicalDriveStringsW(buf_len - 1, buf)
+    if length >= buf_len:
+        buf_len = length + 2
+        buf = ctypes.create_unicode_buffer(buf_len)
+        length = kernel32.GetLogicalDriveStringsW(buf_len - 1, buf)
+    if length == 0:
+        return []
+    # Slice the underlying c_wchar array directly (buf.value stops at the first NUL!)
+    drives_raw = buf[:length].split("\x00")
     result: list[dict[str, Any]] = []
     for drv in drives_raw:
         if not drv:
@@ -231,26 +325,34 @@ def get_logical_drives() -> list[dict[str, Any]]:
     return result
 
 
-def get_network_octets() -> tuple[int, int]:
-    """Return total (rx_bytes, tx_bytes) across non-loopback active interfaces via iphlpapi."""
+def get_network_octets() -> tuple[int, int] | None:
+    """Return total (rx_bytes, tx_bytes) across operational non-loopback interfaces, or None on error."""
+    ERROR_INSUFFICIENT_BUFFER = 122
     size = wintypes.DWORD(0)
     iphlpapi.GetIfTable(None, ctypes.byref(size), False)
     if size.value == 0:
-        return 0, 0
-    buf = ctypes.create_string_buffer(size.value)
-    res = iphlpapi.GetIfTable(buf, ctypes.byref(size), False)
-    if res != 0:
-        return 0, 0
+        return None
+    for _ in range(2):
+        buf = ctypes.create_string_buffer(size.value)
+        res = iphlpapi.GetIfTable(buf, ctypes.byref(size), False)
+        if res == 0:
+            break
+        if res != ERROR_INSUFFICIENT_BUFFER or size.value == 0:
+            return None
+    else:
+        return None
+
     num_entries = ctypes.c_uint32.from_buffer(buf, 0).value
     row_size = ctypes.sizeof(MIB_IFROW)
     rx = 0
     tx = 0
     for i in range(num_entries):
         offset = 4 + i * row_size
-        if offset + row_size > size.value:
+        if offset + row_size > len(buf):
             break
         row = MIB_IFROW.from_buffer(buf, offset)
-        if row.dwType == 24:  # MIB_IF_TYPE_LOOPBACK
+        # Skip loopback (24), tunnel (131), and non-operational adapters
+        if row.dwType in (24, 131) or row.dwOperStatus < 4:
             continue
         rx += int(row.dwInOctets)
         tx += int(row.dwOutOctets)
@@ -258,13 +360,13 @@ def get_network_octets() -> tuple[int, int]:
 
 
 def list_processes() -> list[dict[str, Any]]:
-    """Enumerate running processes with PID, name, threads, and WorkingSet RAM."""
+    """Enumerate running processes with PID, PPID, name, threads, and WorkingSet RAM."""
     TH32CS_SNAPPROCESS = 0x00000002
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     PROCESS_VM_READ = 0x0010
 
     snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snap == wintypes.HANDLE(-1).value:
+    if snap == wintypes.HANDLE(-1).value or not snap:
         return []
     procs: list[dict[str, Any]] = []
     try:
@@ -274,6 +376,7 @@ def list_processes() -> list[dict[str, Any]]:
             return []
         while True:
             pid = int(pe.th32ProcessID)
+            ppid = int(pe.th32ParentProcessID)
             name = pe.szExeFile
             ram_bytes = 0
             if pid > 4:
@@ -290,6 +393,7 @@ def list_processes() -> list[dict[str, Any]]:
                         kernel32.CloseHandle(h)
             procs.append({
                 "pid": pid,
+                "ppid": ppid,
                 "name": name,
                 "threads": int(pe.cntThreads),
                 "ram_bytes": ram_bytes,
@@ -302,8 +406,23 @@ def list_processes() -> list[dict[str, Any]]:
     return procs
 
 
+def _collect_descendant_pids(procs: list[dict[str, Any]], root_pid: int) -> set[int]:
+    children: dict[int, list[int]] = {}
+    for p in procs:
+        children.setdefault(p["ppid"], []).append(p["pid"])
+    excluded = {root_pid}
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        for child in children.get(cur, ()):
+            if child not in excluded:
+                excluded.add(child)
+                stack.append(child)
+    return excluded
+
+
 def get_running_browsers() -> list[str]:
-    """Detect running browsers just like ASC.exe @ 0x798468..0x7987f4."""
+    """Detect running user browsers (ASC.exe @ 0x798468..0x7987f4), excluding this app's own Edge host."""
     targets = {
         "chrome.exe": "Google Chrome",
         "msedge.exe": "Microsoft Edge",
@@ -314,8 +433,16 @@ def get_running_browsers() -> list[str]:
         "waterfox.exe": "Waterfox",
         "palemoon.exe": "Pale Moon",
     }
+    procs = list_processes()
+    excluded_pids: set[int] = set()
+    app_browser_pid_raw = (os.environ.get("ASC_APP_BROWSER_PID") or "").strip()
+    if app_browser_pid_raw.isdigit():
+        excluded_pids = _collect_descendant_pids(procs, int(app_browser_pid_raw))
+
     found: set[str] = set()
-    for p in list_processes():
+    for p in procs:
+        if p["pid"] in excluded_pids:
+            continue
         key = p["name"].lower()
         if key in targets:
             found.add(targets[key])
@@ -324,7 +451,7 @@ def get_running_browsers() -> list[str]:
 
 def clean_ram_working_sets() -> dict[str, Any]:
     """Trim working sets of accessible processes via psapi.EmptyWorkingSet (ASC.exe @ 0x586f20)."""
-    PROCESS_QUERY_INFORMATION = 0x0400
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     PROCESS_SET_QUOTA = 0x0100
 
     before = get_memory_status()
@@ -335,7 +462,7 @@ def clean_ram_working_sets() -> dict[str, Any]:
         pid = p["pid"]
         if pid <= 4 or pid == my_pid:
             continue
-        h = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, False, pid)
+        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, False, pid)
         if not h:
             continue
         try:
@@ -378,15 +505,18 @@ def terminate_process(pid: int) -> dict[str, Any]:
 
 
 def send_to_recycle_bin(path: str) -> bool:
-    """Move file/folder to Windows Recycle Bin safely via SHFileOperationW."""
+    """Move file to Windows Recycle Bin safely via SHFileOperationW."""
     FO_DELETE = 3
     FOF_ALLOWUNDO = 0x0040
     FOF_NOCONFIRMATION = 0x0010
     FOF_SILENT = 0x0004
     FOF_NOERRORUI = 0x0400
 
-    abs_path = os.path.abspath(path)
-    if not os.path.exists(abs_path):
+    blocked, _ = is_protected_system_path(path, allow_windows_temp=True)
+    if blocked:
+        return False
+    abs_path = os.path.realpath(path)
+    if not os.path.isfile(abs_path):
         return False
     op = SHFILEOPSTRUCTW()
     op.hwnd = None
@@ -398,16 +528,14 @@ def send_to_recycle_bin(path: str) -> bool:
     return res == 0 and not op.fAnyOperationsAborted
 
 
-def secure_shred_dod(path: str) -> dict[str, Any]:
+def secure_shred_dod(path: str, allow_windows_temp: bool = False) -> dict[str, Any]:
     """DoD 5220.22-M 3-pass overwrite (0x00, 0xFF, random) + unlink."""
-    abs_path = os.path.abspath(path)
+    blocked, reason = is_protected_system_path(path, allow_windows_temp=allow_windows_temp)
+    if blocked:
+        return {"ok": False, "error": reason}
+    abs_path = os.path.realpath(path)
     if not os.path.isfile(abs_path):
         return {"ok": False, "error": "Target is not a regular file"}
-    # Refuse system directories
-    lower = abs_path.lower()
-    for blocked in ("c:\\windows\\", "c:\\program files\\", "c:\\program files (x86)\\"):
-        if lower.startswith(blocked):
-            return {"ok": False, "error": "Refusing to shred files inside protected system directories"}
     try:
         size = os.path.getsize(abs_path)
         chunk = 65536
@@ -433,7 +561,9 @@ def secure_shred_dod(path: str) -> dict[str, Any]:
 
 
 def open_in_explorer(path: str) -> bool:
-    abs_path = os.path.abspath(path)
+    if not path or not path.strip():
+        return False
+    abs_path = os.path.abspath(path.strip())
     try:
         if os.path.isfile(abs_path):
             subprocess.Popen(["explorer.exe", f"/select,{abs_path}"])
@@ -441,7 +571,7 @@ def open_in_explorer(path: str) -> bool:
             subprocess.Popen(["explorer.exe", abs_path])
         else:
             parent = os.path.dirname(abs_path)
-            if os.path.isdir(parent):
+            if parent and os.path.isdir(parent):
                 subprocess.Popen(["explorer.exe", parent])
             else:
                 return False
@@ -472,7 +602,6 @@ def run_powershell_json(script: str, timeout: int = 12) -> Any:
         out = proc.stdout.strip()
         if not out:
             return None
-        import json
         return json.loads(out)
     except Exception:
         return None
@@ -505,6 +634,8 @@ def get_power_plans() -> dict[str, Any]:
 
 
 def set_power_plan(guid: str) -> bool:
+    if not GUID_RE.match(guid or ""):
+        return False
     try:
         proc = subprocess.run(
             ["powercfg", "/setactive", guid],

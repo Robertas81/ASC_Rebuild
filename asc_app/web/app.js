@@ -2,20 +2,28 @@
 
 const urlParams = new URLSearchParams(window.location.search);
 const AUTH_TOKEN = urlParams.get("token") || "";
+// Immediately scrub session token from browser address bar & history
+if (urlParams.has("token") && window.history && window.history.replaceState) {
+  window.history.replaceState(null, "", window.location.pathname || "/");
+}
 
 const state = {
   tab: "care",
+  monSubTab: "live",
   config: {},
   careModules: [],
   careState: null,
   selectedCategory: "all",
   selectedFixIds: new Set(),
+  fixSelectionInitialized: false,
   carePollTimer: null,
+  carePollInFlight: false,
   ccMode: "large",
   ccSelectedPaths: new Set(),
   turboMode: "work",
   installedApps: [],
   monPollTimer: null,
+  monPollInFlight: false,
   cpuHistory: [],
 };
 
@@ -30,7 +38,15 @@ async function api(path, method = "GET", body = null) {
     opts.body = JSON.stringify(body);
   }
   const resp = await fetch(path, opts);
-  const data = await resp.json();
+  const text = await resp.text();
+  let data = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch (_) {
+      data = { error: text.slice(0, 200) };
+    }
+  }
   if (!resp.ok) {
     throw new Error(data.error || `HTTP ${resp.status}`);
   }
@@ -51,7 +67,23 @@ function esc(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+async function runWithButton(btn, busyText, fn) {
+  if (!btn) return fn();
+  const prevText = btn.textContent;
+  btn.disabled = true;
+  if (busyText) btn.textContent = busyText;
+  try {
+    return await fn();
+  } catch (err) {
+    toast(err.message || "Operation failed", true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevText;
+  }
 }
 
 // --- Bootstrap ---
@@ -81,6 +113,11 @@ async function init() {
     setCareMode(boot.config.care_mode || "ai");
     renderCareState(boot.care_state);
     bindEvents();
+
+    // Resume polling if page was reloaded mid-scan or mid-fix
+    if (boot.care_state && (boot.care_state.status === "wsScanning" || boot.care_state.status === "wsFixing")) {
+      startCarePolling();
+    }
   } catch (err) {
     toast("Failed to connect to local ASC backend: " + err.message, true);
   }
@@ -101,7 +138,7 @@ const TAB_TITLES = {
   monitor: "Performance Monitor & Rescue Center",
 };
 
-function switchTab(tabId) {
+function switchTab(tabId, monSubTabOverride = null) {
   state.tab = tabId;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabId}`));
@@ -112,10 +149,22 @@ function switchTab(tabId) {
   if (tabId === "protect") loadProtect();
   if (tabId === "updater") loadInstalledApps();
   if (tabId === "monitor") {
-    startMonitorPolling();
-    loadRescueList();
+    setMonitorSubTab(monSubTabOverride || state.monSubTab || "live");
   } else {
     stopMonitorPolling();
+  }
+}
+
+function setMonitorSubTab(subTab) {
+  state.monSubTab = subTab;
+  document.querySelectorAll("[data-mon-tab]").forEach((x) => x.classList.toggle("active", x.dataset.monTab === subTab));
+  document.getElementById("mon-live-panel").classList.toggle("hidden", subTab !== "live");
+  document.getElementById("mon-rescue-panel").classList.toggle("hidden", subTab !== "rescue");
+  if (subTab === "live") {
+    startMonitorPolling();
+  } else {
+    stopMonitorPolling();
+    loadRescueList();
   }
 }
 
@@ -157,6 +206,9 @@ async function startCareScan() {
   const mode = state.config.care_mode || "ai";
   const selected = [...document.querySelectorAll(".care-mod-chk:checked")].map((c) => c.value);
   try {
+    state.selectedFixIds.clear();
+    state.fixSelectionInitialized = false;
+    state.selectedCategory = "all";
     const res = await api("/api/care/scan", "POST", { mode, selected_modules: selected });
     if (!res.ok) {
       toast(res.error || "Unable to start scan", true);
@@ -169,22 +221,38 @@ async function startCareScan() {
   }
 }
 
+function stopCarePolling() {
+  if (state.carePollTimer) {
+    clearTimeout(state.carePollTimer);
+    state.carePollTimer = null;
+  }
+}
+
 function startCarePolling() {
-  if (state.carePollTimer) clearInterval(state.carePollTimer);
-  state.carePollTimer = setInterval(async () => {
+  stopCarePolling();
+  const poll = async () => {
+    if (state.carePollInFlight) return;
+    state.carePollInFlight = true;
     try {
       const st = await api("/api/care/state");
       renderCareState(st);
-      if (st.status !== "wsScanning" && st.status !== "wsFixing") {
-        clearInterval(state.carePollTimer);
-        state.carePollTimer = null;
+      if (st.status === "wsScanning" || st.status === "wsFixing") {
+        state.carePollTimer = setTimeout(poll, 450);
+      } else {
+        stopCarePolling();
         if (st.status === "wsFixed") refreshRescueBadge();
       }
-    } catch (_) {}
-  }, 450);
+    } catch (_) {
+      state.carePollTimer = setTimeout(poll, 1000);
+    } finally {
+      state.carePollInFlight = false;
+    }
+  };
+  state.carePollTimer = setTimeout(poll, 350);
 }
 
 function renderCareState(st) {
+  if (!st) return;
   state.careState = st;
   const idleV = document.getElementById("care-idle-view");
   const progV = document.getElementById("care-progress-view");
@@ -202,7 +270,8 @@ function renderCareState(st) {
     document.getElementById("careGaugeArc").style.strokeDashoffset = String(circ - (circ * pct) / 100);
     document.getElementById("careProgressPct").textContent = `${pct}%`;
     document.getElementById("careProgressState").textContent = st.status === "wsFixing" ? "Fixing..." : "Scanning...";
-    document.getElementById("careActiveModule").textContent = st.current_module_name || (st.status === "wsFixing" ? "Applying fixes..." : "Scanning...");
+    document.getElementById("careActiveModule").textContent =
+      st.current_module_name || (st.status === "wsFixing" ? "Applying fixes..." : "Scanning...");
     document.getElementById("careActiveDetail").textContent = st.current_detail || "";
     document.getElementById("liveIssues").textContent = String(st.summary.total_issues);
     document.getElementById("liveBytes").textContent = st.summary.clean_bytes_fmt;
@@ -211,21 +280,23 @@ function renderCareState(st) {
     strip.innerHTML = Object.values(st.modules)
       .map(
         (m) => `
-        <div class="mod-status-pill ${m.status}">
+        <div class="mod-status-pill ${esc(m.status)}">
           <span>${esc(m.name)}</span>
           <strong>${m.status === "done" ? m.count : m.status === "scanning" ? "..." : "—"}</strong>
         </div>`
       )
       .join("");
   } else if (st.status === "wsScanFinished") {
-    // Initialize default selection once
-    if (state.selectedFixIds.size === 0) {
+    if (!state.fixSelectionInitialized) {
+      state.selectedFixIds.clear();
       Object.values(st.modules).forEach((m) =>
         m.items.forEach((it) => {
           if (it.selected && it.fixable) state.selectedFixIds.add(it.id);
         })
       );
+      state.fixSelectionInitialized = true;
     }
+
     const badge = document.getElementById("resHealthBadge");
     badge.textContent = `${st.summary.health_label} (${st.summary.health_score})`;
     badge.className = "health-pill " + (st.summary.health_score >= 80 ? "" : st.summary.health_score >= 55 ? "fair" : "risk");
@@ -249,8 +320,16 @@ function renderCareState(st) {
     renderResultsTable(st);
   } else if (st.status === "wsFixed" && st.fix_result) {
     const f = st.fix_result;
+    const titleEl = fixV.querySelector("h2");
+    if (titleEl) {
+      titleEl.textContent = f.stopped
+        ? "Fix Stopped"
+        : f.total_fixed === 0
+        ? "No Changes Applied"
+        : "Fix Completed!";
+    }
     document.getElementById("fixedSummaryText").textContent =
-      `Completed in ${f.duration_sec}s. Your PC health status is now ${f.health_label} (${f.health_score}/100).`;
+      `Finished in ${f.duration_sec}s. Current PC health status: ${f.health_label} (${f.health_score}/100).`;
     document.getElementById("fixedMetricsGrid").innerHTML = `
       <div class="fixed-metric"><strong>${f.total_fixed}</strong><span class="muted small">Items Fixed</span></div>
       <div class="fixed-metric"><strong>${esc(f.bytes_freed_fmt)}</strong><span class="muted small">Disk Space Freed</span></div>
@@ -263,6 +342,7 @@ function renderCareState(st) {
     } else {
       sk.classList.add("hidden");
     }
+    document.getElementById("btnFixedRescue").classList.toggle("hidden", !f.rescue_snapshot_id);
     document.getElementById("lastScanMeta").textContent = `Last fix: just now (Health: ${f.health_score})`;
   }
 }
@@ -320,7 +400,7 @@ function renderResultsTable(st) {
         <td>${esc(it.detail)}<div class="muted small">${esc(it.recommendation)}</div></td>
         <td>${esc(it.bytes_fmt || "—")}</td>
         <td>
-          <button class="btn-ghost btn-xs btn-ignore-item" data-mod="${esc(it.module)}" data-target="${esc(it.target)}" data-name="${esc(it.name)}">Ignore</button>
+          <button class="btn-ghost btn-xs btn-ignore-item" data-id="${esc(it.id)}" data-mod="${esc(it.module)}" data-target="${esc(it.target)}" data-name="${esc(it.name)}">Ignore</button>
           ${canOpen ? `<button class="btn-ghost btn-xs btn-open-loc" data-path="${esc(it.target)}">Open</button>` : ""}
         </td>
       </tr>`;
@@ -335,19 +415,30 @@ function renderResultsTable(st) {
   });
   tbody.querySelectorAll(".btn-ignore-item").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      await api("/api/ignore/add", "POST", { module: btn.dataset.mod, target: btn.dataset.target, label: btn.dataset.name });
-      toast(`Added to Ignore List: ${btn.dataset.name}`);
-      // Remove from local view
-      Object.values(state.careState.modules).forEach((m) => {
-        m.items = m.items.filter((x) => x.target !== btn.dataset.target);
-        m.count = m.items.length;
-      });
-      renderResultsCategories(state.careState);
-      renderResultsTable(state.careState);
+      try {
+        await api("/api/ignore/add", "POST", {
+          module: btn.dataset.mod,
+          target: btn.dataset.target,
+          label: btn.dataset.name,
+        });
+        state.selectedFixIds.delete(btn.dataset.id);
+        // Fetch authoritative updated Care state from backend (with recomputed counts/summary)
+        const updated = await api("/api/care/state");
+        renderCareState(updated);
+        toast(`Added to Ignore List: ${btn.dataset.name}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
     });
   });
   tbody.querySelectorAll(".btn-open-loc").forEach((btn) => {
-    btn.addEventListener("click", () => api("/api/open-location", "POST", { path: btn.dataset.path }));
+    btn.addEventListener("click", async () => {
+      try {
+        await api("/api/open-location", "POST", { path: btn.dataset.path });
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
   });
 }
 
@@ -375,24 +466,35 @@ async function loadCustomCleanDrives() {
   }
 }
 
+function resetCustomCleanResults() {
+  state.ccSelectedPaths.clear();
+  document.getElementById("btnDeleteSelectedCC").classList.add("hidden");
+  document.getElementById("ccResultTitle").textContent = "Select a folder and click Scan Now";
+  document.getElementById("ccResultSummary").textContent = "";
+  document.getElementById("ccResultsContainer").innerHTML =
+    `<div class="empty-state">Choose Downloads, Documents, Desktop, or any drive above and click Scan Now.</div>`;
+}
+
 async function runCustomCleanScan() {
   const root = document.getElementById("ccRootPath").value.trim();
   if (!root) {
     toast("Please choose a target folder or drive.", true);
     return;
   }
+  const scanBtn = document.getElementById("btnRunCustomClean");
   const container = document.getElementById("ccResultsContainer");
   container.innerHTML = `<div class="empty-state">Scanning ${esc(root)}...</div>`;
   state.ccSelectedPaths.clear();
   document.getElementById("btnDeleteSelectedCC").classList.add("hidden");
 
-  try {
+  await runWithButton(scanBtn, "Scanning...", async () => {
     if (state.ccMode === "large") {
       const minMb = Number(document.getElementById("ccMinMb").value || 25);
       const res = await api("/api/custom-clean/large", "POST", { root, min_size_mb: minMb });
       if (!res.ok) throw new Error(res.error);
       document.getElementById("ccResultTitle").textContent = `Large Files (${res.count})`;
-      document.getElementById("ccResultSummary").textContent = `Total: ${res.total_fmt} across ${res.scanned_files} files scanned`;
+      document.getElementById("ccResultSummary").textContent =
+        `Total: ${res.total_fmt} across ${res.scanned_files} files scanned${res.capped ? " (scan cap reached)" : ""}`;
       if (res.items.length === 0) {
         container.innerHTML = `<div class="empty-state">No files found >= ${minMb} MB in ${esc(root)}.</div>`;
         return;
@@ -415,7 +517,8 @@ async function runCustomCleanScan() {
       const res = await api("/api/custom-clean/duplicates", "POST", { root, min_size_kb: minKb });
       if (!res.ok) throw new Error(res.error);
       document.getElementById("ccResultTitle").textContent = `Duplicate Groups (${res.group_count})`;
-      document.getElementById("ccResultSummary").textContent = `Reclaimable: ${res.wasted_fmt} (${res.scanned_files} files scanned)`;
+      document.getElementById("ccResultSummary").textContent =
+        `Reclaimable: ${res.wasted_fmt} (${res.scanned_files} files scanned${res.capped ? ", scan cap reached" : ""})`;
       if (res.groups.length === 0) {
         container.innerHTML = `<div class="empty-state">No exact duplicate files found in ${esc(root)}.</div>`;
         return;
@@ -451,13 +554,16 @@ async function runCustomCleanScan() {
       });
     });
     container.querySelectorAll(".cc-open-btn").forEach((b) => {
-      b.addEventListener("click", () => api("/api/open-location", "POST", { path: b.dataset.path }));
+      b.addEventListener("click", async () => {
+        try {
+          await api("/api/open-location", "POST", { path: b.dataset.path });
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
     });
     document.getElementById("btnDeleteSelectedCC").classList.toggle("hidden", state.ccSelectedPaths.size === 0);
-  } catch (err) {
-    container.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
-    toast(err.message, true);
-  }
+  });
 }
 
 // --- TAB 3: SPEED UP ---
@@ -484,7 +590,6 @@ async function loadSpeedUp() {
     document.getElementById("suRamBar").style.width = `${ov.memory.load_pct}%`;
     document.getElementById("suRamDetail").textContent = `${ov.memory.used_fmt} / ${ov.memory.total_fmt} used (${ov.memory.avail_fmt} free)`;
 
-    // Startup table
     const stBody = document.getElementById("startupTableBody");
     stBody.innerHTML = startup.items.length
       ? startup.items
@@ -505,22 +610,24 @@ async function loadSpeedUp() {
       : `<tr><td colspan="5" class="empty-cell">No startup items detected.</td></tr>`;
 
     stBody.querySelectorAll(".btn-toggle-startup").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const res = await api("/api/speedup/startup/toggle", "POST", {
-          hive: b.dataset.hive,
-          subkey: b.dataset.subkey,
-          name: b.dataset.name,
-          enabled: b.dataset.next === "1",
-        });
-        if (!res.ok) toast(res.error, true);
-        else {
-          toast(`${b.dataset.name} ${b.dataset.next === "1" ? "enabled" : "disabled"}`);
-          loadSpeedUp();
-        }
-      });
+      b.addEventListener("click", () =>
+        runWithButton(b, "...", async () => {
+          const res = await api("/api/speedup/startup/toggle", "POST", {
+            hive: b.dataset.hive,
+            subkey: b.dataset.subkey,
+            name: b.dataset.name,
+            enabled: b.dataset.next === "1",
+          });
+          if (!res.ok) toast(res.error, true);
+          else {
+            toast(`${b.dataset.name} ${b.dataset.next === "1" ? "enabled" : "disabled"} (Rescue backup saved)`);
+            refreshRescueBadge();
+            await loadSpeedUp();
+          }
+        })
+      );
     });
 
-    // Deep Optimization table
     const dpBody = document.getElementById("deepOptTableBody");
     dpBody.innerHTML = deep.items
       .map(
@@ -539,13 +646,15 @@ async function loadSpeedUp() {
       .join("");
 
     dpBody.querySelectorAll(".btn-apply-deep").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const res = await api("/api/speedup/deep/apply", "POST", { tweak_ids: [b.dataset.id] });
-        if (res.failed && res.failed.length) toast(res.failed[0], true);
-        else toast("Optimization applied (Rescue backup created)");
-        refreshRescueBadge();
-        loadSpeedUp();
-      });
+      b.addEventListener("click", () =>
+        runWithButton(b, "...", async () => {
+          const res = await api("/api/speedup/deep/apply", "POST", { tweak_ids: [b.dataset.id] });
+          if (res.failed && res.failed.length) toast(res.failed[0], true);
+          else toast("Optimization applied (Rescue backup created)");
+          refreshRescueBadge();
+          await loadSpeedUp();
+        })
+      );
     });
   } catch (err) {
     toast(err.message, true);
@@ -590,13 +699,15 @@ async function loadProtect() {
       )
       .join("");
     rBody.querySelectorAll(".btn-apply-reinf").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const res = await api("/api/protect/reinforce/apply", "POST", { rule_ids: [b.dataset.id] });
-        if (res.failed && res.failed.length) toast(res.failed[0], true);
-        else toast("Security policy hardened (Rescue backup created)");
-        refreshRescueBadge();
-        loadProtect();
-      });
+      b.addEventListener("click", () =>
+        runWithButton(b, "...", async () => {
+          const res = await api("/api/protect/reinforce/apply", "POST", { rule_ids: [b.dataset.id] });
+          if (res.failed && res.failed.length) toast(res.failed[0], true);
+          else toast("Security policy hardened (Rescue backup created)");
+          refreshRescueBadge();
+          await loadProtect();
+        })
+      );
     });
 
     const bList = document.getElementById("browserPrivacyList");
@@ -615,14 +726,16 @@ async function loadProtect() {
       : `<div class="empty-state">No supported browser profiles found.</div>`;
 
     bList.querySelectorAll(".btn-sweep-browser").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const res = await api("/api/protect/browser/clean", "POST", { browser: b.dataset.name });
-        if (!res.ok) toast(res.error, true);
-        else {
-          toast(`Swept ${res.deleted} files (${res.freed_fmt}) from ${res.browser}`);
-          loadProtect();
-        }
-      });
+      b.addEventListener("click", () =>
+        runWithButton(b, "...", async () => {
+          const res = await api("/api/protect/browser/clean", "POST", { browser: b.dataset.name });
+          if (!res.ok) toast(res.error, true);
+          else {
+            toast(`Swept ${res.deleted} files (${res.freed_fmt}) from ${res.browser}`);
+            await loadProtect();
+          }
+        })
+      );
     });
   } catch (err) {
     toast(err.message, true);
@@ -647,21 +760,27 @@ function renderInstalledApps(filter) {
   const rows = state.installedApps.filter(
     (a) => !q || a.name.toLowerCase().includes(q) || a.publisher.toLowerCase().includes(q)
   );
-  document.getElementById("installedTableBody").innerHTML = rows
-    .slice(0, 150)
+  const tbody = document.getElementById("installedTableBody");
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="3" class="empty-cell">No matching installed applications.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows
+    .slice(0, 200)
     .map((a) => `<tr><td><strong>${esc(a.name)}</strong></td><td>${esc(a.version)}</td><td class="muted">${esc(a.publisher)}</td></tr>`)
     .join("");
 }
 
 async function checkSoftwareUpdates() {
   const btn = document.getElementById("btnCheckUpdates");
-  btn.disabled = true;
-  btn.textContent = "Checking...";
   document.getElementById("updaterNote").textContent = "Running winget upgrade check...";
-  try {
+  await runWithButton(btn, "Checking...", async () => {
     const res = await api("/api/updater/check");
-    state.installedApps = res.installed || state.installedApps;
-    renderInstalledApps(document.getElementById("installedFilter").value || "");
+    if (Array.isArray(res.installed) && res.installed.length > 0) {
+      state.installedApps = res.installed;
+      document.getElementById("installedAppsTitle").textContent = `Installed Applications (${res.installed_count})`;
+      renderInstalledApps(document.getElementById("installedFilter").value || "");
+    }
     document.getElementById("updaterOutdatedTitle").textContent = `Outdated Software (${res.outdated.length})`;
     document.getElementById("updaterNote").textContent = res.note || `Checked ${res.installed_count} installed apps`;
 
@@ -688,12 +807,18 @@ async function checkSoftwareUpdates() {
         b.addEventListener("click", async () => {
           b.disabled = true;
           b.textContent = "Updating...";
-          const r = await api("/api/updater/upgrade", "POST", { package_id: b.dataset.id });
-          if (r.ok) {
-            toast(`Updated ${b.dataset.id}`);
-            b.textContent = "Updated";
-          } else {
-            toast(`Update failed: ${r.error || r.output}`, true);
+          try {
+            const r = await api("/api/updater/upgrade", "POST", { package_id: b.dataset.id });
+            if (r.ok) {
+              toast(`Updated ${b.dataset.id}`);
+              b.textContent = "Updated";
+            } else {
+              toast(`Update failed: ${r.error || r.output}`, true);
+              b.disabled = false;
+              b.textContent = "Retry";
+            }
+          } catch (err) {
+            toast(`Update error: ${err.message}`, true);
             b.disabled = false;
             b.textContent = "Retry";
           }
@@ -701,32 +826,45 @@ async function checkSoftwareUpdates() {
       });
       body.querySelectorAll(".btn-ign-pkg").forEach((b) => {
         b.addEventListener("click", async () => {
-          await api("/api/ignore/add", "POST", { module: "updater", target: b.dataset.id, label: b.dataset.name });
-          toast(`Ignored ${b.dataset.name}`);
-          b.closest("tr").remove();
+          try {
+            await api("/api/ignore/add", "POST", { module: "updater", target: b.dataset.id, label: b.dataset.name });
+            toast(`Ignored ${b.dataset.name}`);
+            b.closest("tr").remove();
+          } catch (err) {
+            toast(err.message, true);
+          }
         });
       });
     }
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Check for Updates";
-  }
+  });
 }
 
 // --- TAB 6: MONITOR & RESCUE ---
-function startMonitorPolling() {
-  fetchMonitorSnapshot(true);
-  if (state.monPollTimer) clearInterval(state.monPollTimer);
-  state.monPollTimer = setInterval(() => fetchMonitorSnapshot(false), 2000);
-}
-
 function stopMonitorPolling() {
   if (state.monPollTimer) {
-    clearInterval(state.monPollTimer);
+    clearTimeout(state.monPollTimer);
     state.monPollTimer = null;
   }
+}
+
+function startMonitorPolling() {
+  stopMonitorPolling();
+  let first = true;
+  const tick = async () => {
+    if (state.tab !== "monitor" || state.monSubTab !== "live") return;
+    if (state.monPollInFlight) return;
+    state.monPollInFlight = true;
+    try {
+      await fetchMonitorSnapshot(first);
+      first = false;
+    } finally {
+      state.monPollInFlight = false;
+      if (state.tab === "monitor" && state.monSubTab === "live") {
+        state.monPollTimer = setTimeout(tick, 2000);
+      }
+    }
+  };
+  tick();
 }
 
 async function fetchMonitorSnapshot(includeThermals) {
@@ -785,11 +923,15 @@ async function fetchMonitorSnapshot(includeThermals) {
     pBody.querySelectorAll(".btn-end-task").forEach((b) => {
       b.addEventListener("click", async () => {
         if (!confirm(`End process ${b.dataset.name} (PID ${b.dataset.pid})?`)) return;
-        const r = await api("/api/monitor/end-task", "POST", { pid: Number(b.dataset.pid) });
-        if (!r.ok) toast(r.error, true);
-        else {
-          toast(`Terminated ${b.dataset.name}`);
-          fetchMonitorSnapshot(false);
+        try {
+          const r = await api("/api/monitor/end-task", "POST", { pid: Number(b.dataset.pid) });
+          if (!r.ok) toast(r.error, true);
+          else {
+            toast(`Terminated ${b.dataset.name}`);
+            fetchMonitorSnapshot(false);
+          }
+        } catch (err) {
+          toast(err.message, true);
         }
       });
     });
@@ -847,18 +989,22 @@ async function loadRescueList() {
       )
       .join("");
     body.querySelectorAll(".btn-restore-snap").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const res = await api("/api/rescue/restore", "POST", { id: b.dataset.id });
-        if (res.ok) toast(`Restored ${res.restored} settings from ${b.dataset.id}`);
-        else toast(`Partial restore (${res.restored} ok, ${res.failed?.length || 0} failed)`, true);
-        loadRescueList();
-      });
+      b.addEventListener("click", () =>
+        runWithButton(b, "...", async () => {
+          const res = await api("/api/rescue/restore", "POST", { id: b.dataset.id });
+          if (res.ok) toast(`Restored ${res.restored} settings from ${b.dataset.id}`);
+          else toast(`Partial restore (${res.restored} ok, ${res.failed?.length || 0} failed)`, true);
+          await loadRescueList();
+        })
+      );
     });
     body.querySelectorAll(".btn-del-snap").forEach((b) => {
-      b.addEventListener("click", async () => {
-        await api("/api/rescue/delete", "POST", { id: b.dataset.id });
-        loadRescueList();
-      });
+      b.addEventListener("click", () =>
+        runWithButton(b, "...", async () => {
+          await api("/api/rescue/delete", "POST", { id: b.dataset.id });
+          await loadRescueList();
+        })
+      );
     });
   } catch (err) {
     toast(err.message, true);
@@ -868,34 +1014,46 @@ async function loadRescueList() {
 // --- SETTINGS MODAL ---
 async function openSettingsModal() {
   document.getElementById("settingsModal").classList.remove("hidden");
-  const data = await api("/api/settings");
-  state.config = data.config;
-  document.getElementById("setTheme").value = data.config.theme || "dark";
-  document.getElementById("setFontSize").value = data.config.font_size || "normal";
-  document.getElementById("setTempDays").value = String(data.config.temp_keep_days ?? 1);
-  document.getElementById("setDodDelete").checked = Boolean(data.config.secure_delete_dod);
+  try {
+    const data = await api("/api/settings");
+    state.config = data.config;
+    document.getElementById("setTheme").value = data.config.theme || "dark";
+    document.getElementById("setFontSize").value = data.config.font_size || "normal";
+    document.getElementById("setTempDays").value = String(data.config.temp_keep_days ?? 1);
+    document.getElementById("setDodDelete").checked = Boolean(data.config.secure_delete_dod);
 
-  const ignBody = document.getElementById("ignoreTableBody");
-  ignBody.innerHTML = data.ignores.length
-    ? data.ignores
-        .map(
-          (i) => `<tr>
-          <td>${esc(i.module)}</td>
-          <td><strong>${esc(i.label)}</strong><div class="muted small">${esc(i.target)}</div></td>
-          <td>${esc(i.added_at)}</td>
-          <td><button class="btn-ghost btn-xs btn-rm-ign" data-id="${esc(i.id)}">Remove</button></td>
-        </tr>`
-        )
-        .join("")
-    : `<tr><td colspan="4" class="empty-cell">Ignore List is empty.</td></tr>`;
-  ignBody.querySelectorAll(".btn-rm-ign").forEach((b) => {
-    b.addEventListener("click", async () => {
-      await api("/api/ignore/remove", "POST", { id: b.dataset.id });
-      openSettingsModal();
+    const ignBody = document.getElementById("ignoreTableBody");
+    ignBody.innerHTML = data.ignores.length
+      ? data.ignores
+          .map(
+            (i) => `<tr>
+            <td>${esc(i.module)}</td>
+            <td><strong>${esc(i.label)}</strong><div class="muted small">${esc(i.target)}</div></td>
+            <td>${esc(i.added_at)}</td>
+            <td><button class="btn-ghost btn-xs btn-rm-ign" data-id="${esc(i.id)}">Remove</button></td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="4" class="empty-cell">Ignore List is empty.</td></tr>`;
+    ignBody.querySelectorAll(".btn-rm-ign").forEach((b) => {
+      b.addEventListener("click", async () => {
+        try {
+          await api("/api/ignore/remove", "POST", { id: b.dataset.id });
+          openSettingsModal();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
     });
-  });
 
-  document.getElementById("activityLogBox").textContent = (data.logs || []).join("\n") || "(No activity logged yet)";
+    document.getElementById("activityLogBox").textContent = (data.logs || []).join("\n") || "(No activity logged yet)";
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function closeSettingsModal() {
+  document.getElementById("settingsModal").classList.add("hidden");
 }
 
 // --- Event Wiring ---
@@ -905,20 +1063,24 @@ function bindEvents() {
   });
 
   // Topbar quick actions
-  document.getElementById("btnQuickRam").addEventListener("click", async () => {
-    const r = await api("/api/speedup/ram-clean", "POST");
-    toast(`RAM Cleaned: released ${r.released_fmt} (${r.processes_trimmed} processes trimmed)`);
-    if (state.tab === "speedup") loadSpeedUp();
-  });
-  document.getElementById("btnQuickRescue").addEventListener("click", () => {
-    switchTab("monitor");
-    document.querySelector('[data-mon-tab="rescue"]').click();
-  });
+  const btnQuickRam = document.getElementById("btnQuickRam");
+  btnQuickRam.addEventListener("click", () =>
+    runWithButton(btnQuickRam, "Cleaning...", async () => {
+      const r = await api("/api/speedup/ram-clean", "POST");
+      toast(`RAM Cleaned: released ${r.released_fmt} (${r.processes_trimmed} processes trimmed)`);
+      if (state.tab === "speedup") loadSpeedUp();
+    })
+  );
+  document.getElementById("btnQuickRescue").addEventListener("click", () => switchTab("monitor", "rescue"));
   document.getElementById("btnThemeToggle").addEventListener("click", async () => {
-    const next = state.config.theme === "dark" ? "light" : "dark";
-    const r = await api("/api/settings/update", "POST", { theme: next });
-    state.config = r.config;
-    applyThemeAndFont();
+    try {
+      const next = state.config.theme === "dark" ? "light" : "dark";
+      const r = await api("/api/settings/update", "POST", { theme: next });
+      state.config = r.config;
+      applyThemeAndFont();
+    } catch (err) {
+      toast(err.message, true);
+    }
   });
 
   // Care controls
@@ -929,40 +1091,48 @@ function bindEvents() {
     updateSelectedModuleCount();
   });
   document.getElementById("careModuleGrid").addEventListener("change", updateSelectedModuleCount);
-  document.getElementById("btnStartScan").addEventListener("click", () => {
-    state.selectedFixIds.clear();
-    state.selectedCategory = "all";
-    startCareScan();
-  });
+  document.getElementById("btnStartScan").addEventListener("click", startCareScan);
   document.getElementById("btnStopCare").addEventListener("click", async () => {
-    const r = await api("/api/care/stop", "POST");
-    renderCareState(r.state);
-  });
-  document.getElementById("btnCareBack").addEventListener("click", async () => {
-    const r = await api("/api/care/reset", "POST");
-    renderCareState(r.state);
-  });
-  document.getElementById("btnFixedFinish").addEventListener("click", async () => {
-    const r = await api("/api/care/reset", "POST");
-    renderCareState(r.state);
-  });
-  document.getElementById("btnFixedRescue").addEventListener("click", () => {
-    switchTab("monitor");
-    document.querySelector('[data-mon-tab="rescue"]').click();
-  });
-  document.getElementById("btnCareFixNow").addEventListener("click", async () => {
-    if (state.selectedFixIds.size === 0) {
-      toast("Please select at least one fixable item.", true);
-      return;
+    try {
+      const r = await api("/api/care/stop", "POST");
+      renderCareState(r.state);
+      // Keep polling until worker finishes cooperative stop and writes final state
+      startCarePolling();
+    } catch (err) {
+      toast(err.message, true);
     }
-    const r = await api("/api/care/fix", "POST", { item_ids: [...state.selectedFixIds] });
-    if (!r.ok) {
-      toast(r.error, true);
-      return;
-    }
-    renderCareState(r.state);
-    startCarePolling();
   });
+  const resetCare = async () => {
+    try {
+      stopCarePolling();
+      state.selectedFixIds.clear();
+      state.fixSelectionInitialized = false;
+      const r = await api("/api/care/reset", "POST");
+      renderCareState(r.state);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  document.getElementById("btnCareBack").addEventListener("click", resetCare);
+  document.getElementById("btnFixedFinish").addEventListener("click", resetCare);
+  document.getElementById("btnFixedRescue").addEventListener("click", () => switchTab("monitor", "rescue"));
+
+  const btnCareFixNow = document.getElementById("btnCareFixNow");
+  btnCareFixNow.addEventListener("click", () =>
+    runWithButton(btnCareFixNow, "Starting...", async () => {
+      if (state.selectedFixIds.size === 0) {
+        toast("Please select at least one fixable item.", true);
+        return;
+      }
+      const r = await api("/api/care/fix", "POST", { item_ids: [...state.selectedFixIds] });
+      if (!r.ok) {
+        toast(r.error, true);
+        return;
+      }
+      renderCareState(r.state);
+      startCarePolling();
+    })
+  );
   document.getElementById("btnSelAllItems").addEventListener("click", () => {
     getVisibleCareItems(state.careState).forEach((it) => {
       if (it.fixable) state.selectedFixIds.add(it.id);
@@ -989,17 +1159,21 @@ function bindEvents() {
       document.querySelectorAll("[data-cc-mode]").forEach((x) => x.classList.toggle("active", x === b));
       document.getElementById("ccLargeOpts").classList.toggle("hidden", state.ccMode !== "large");
       document.getElementById("ccDupOpts").classList.toggle("hidden", state.ccMode !== "duplicates");
+      resetCustomCleanResults();
     });
   });
   document.getElementById("btnRunCustomClean").addEventListener("click", runCustomCleanScan);
-  document.getElementById("btnDeleteSelectedCC").addEventListener("click", async () => {
-    const paths = [...state.ccSelectedPaths];
-    if (!paths.length) return;
-    if (!confirm(`Move ${paths.length} selected file(s) to the Recycle Bin?`)) return;
-    const r = await api("/api/custom-clean/delete", "POST", { paths });
-    toast(`Recycled ${r.deleted} file(s), freed ${r.freed_fmt}`);
-    runCustomCleanScan();
-  });
+  const btnDeleteCC = document.getElementById("btnDeleteSelectedCC");
+  btnDeleteCC.addEventListener("click", () =>
+    runWithButton(btnDeleteCC, "Recycling...", async () => {
+      const paths = [...state.ccSelectedPaths];
+      if (!paths.length) return;
+      if (!confirm(`Move ${paths.length} selected file(s) to the Recycle Bin?`)) return;
+      const r = await api("/api/custom-clean/delete", "POST", { paths });
+      toast(`Recycled ${r.deleted} file(s), freed ${r.freed_fmt}` + (r.failed?.length ? ` (${r.failed.length} failed)` : ""));
+      await runCustomCleanScan();
+    })
+  );
 
   // Speed Up controls
   document.querySelectorAll("[data-tmode]").forEach((b) => {
@@ -1008,19 +1182,25 @@ function bindEvents() {
       document.querySelectorAll("[data-tmode]").forEach((x) => x.classList.toggle("active", x === b));
     });
   });
-  document.getElementById("btnToggleTurbo").addEventListener("click", async () => {
-    const isOn = document.getElementById("btnToggleTurbo").textContent.includes("Off");
-    const r = await api("/api/speedup/turbo", "POST", { enable: !isOn, mode: state.turboMode });
-    if (r.turbo_active) toast(`Turbo Boost (${r.mode}) ON — released ${r.stats.ram_released_fmt}`);
-    else toast("Turbo Boost turned OFF");
-    refreshRescueBadge();
-    loadSpeedUp();
-  });
-  document.getElementById("btnSpeedCleanRam").addEventListener("click", async () => {
-    const r = await api("/api/speedup/ram-clean", "POST");
-    toast(`RAM Cleaned: released ${r.released_fmt}`);
-    loadSpeedUp();
-  });
+  const btnToggleTurbo = document.getElementById("btnToggleTurbo");
+  btnToggleTurbo.addEventListener("click", () =>
+    runWithButton(btnToggleTurbo, "Switching...", async () => {
+      const isOn = document.getElementById("turboStatusChip").classList.contains("on");
+      const r = await api("/api/speedup/turbo", "POST", { enable: !isOn, mode: state.turboMode });
+      if (r.turbo_active) toast(`Turbo Boost (${r.mode}) ON — released ${r.stats.ram_released_fmt}`);
+      else toast("Turbo Boost turned OFF");
+      refreshRescueBadge();
+      await loadSpeedUp();
+    })
+  );
+  const btnSpeedCleanRam = document.getElementById("btnSpeedCleanRam");
+  btnSpeedCleanRam.addEventListener("click", () =>
+    runWithButton(btnSpeedCleanRam, "Cleaning...", async () => {
+      const r = await api("/api/speedup/ram-clean", "POST");
+      toast(`RAM Cleaned: released ${r.released_fmt}`);
+      await loadSpeedUp();
+    })
+  );
   document.querySelectorAll("[data-su-tab]").forEach((b) => {
     b.addEventListener("click", () => {
       document.querySelectorAll("[data-su-tab]").forEach((x) => x.classList.toggle("active", x === b));
@@ -1029,32 +1209,41 @@ function bindEvents() {
     });
   });
   document.getElementById("btnRefreshStartup").addEventListener("click", loadSpeedUp);
-  document.getElementById("btnApplyAllDeep").addEventListener("click", async () => {
-    const r = await api("/api/speedup/deep/apply", "POST", {});
-    toast(`Applied ${r.applied} optimizations` + (r.failed?.length ? ` (${r.failed.length} require Admin)` : ""));
-    refreshRescueBadge();
-    loadSpeedUp();
-  });
+  const btnApplyAllDeep = document.getElementById("btnApplyAllDeep");
+  btnApplyAllDeep.addEventListener("click", () =>
+    runWithButton(btnApplyAllDeep, "Optimizing...", async () => {
+      const r = await api("/api/speedup/deep/apply", "POST", {});
+      toast(`Applied ${r.applied} optimizations` + (r.failed?.length ? ` (${r.failed.length} require Admin)` : ""));
+      refreshRescueBadge();
+      await loadSpeedUp();
+    })
+  );
 
   // Protect controls
   document.getElementById("btnRefreshProtect").addEventListener("click", loadProtect);
-  document.getElementById("btnApplyReinforceAll").addEventListener("click", async () => {
-    const r = await api("/api/protect/reinforce/apply", "POST", {});
-    toast(`Hardened ${r.applied} policies` + (r.failed?.length ? ` (${r.failed.length} require Admin)` : ""));
-    refreshRescueBadge();
-    loadProtect();
-  });
-  document.getElementById("btnShredFile").addEventListener("click", async () => {
-    const path = document.getElementById("shredFilePath").value.trim();
-    if (!path) return toast("Enter a file path to shred.", true);
-    if (!confirm(`PERMANENTLY shred "${path}" with 3-pass DoD 5220.22-M overwrite?\nThis cannot be undone!`)) return;
-    const r = await api("/api/protect/shred", "POST", { path });
-    if (!r.ok) toast(r.error, true);
-    else {
-      toast(`File permanently shredded (3 passes)`);
-      document.getElementById("shredFilePath").value = "";
-    }
-  });
+  const btnApplyReinforceAll = document.getElementById("btnApplyReinforceAll");
+  btnApplyReinforceAll.addEventListener("click", () =>
+    runWithButton(btnApplyReinforceAll, "Hardening...", async () => {
+      const r = await api("/api/protect/reinforce/apply", "POST", {});
+      toast(`Hardened ${r.applied} policies` + (r.failed?.length ? ` (${r.failed.length} require Admin)` : ""));
+      refreshRescueBadge();
+      await loadProtect();
+    })
+  );
+  const btnShredFile = document.getElementById("btnShredFile");
+  btnShredFile.addEventListener("click", () =>
+    runWithButton(btnShredFile, "Shredding...", async () => {
+      const path = document.getElementById("shredFilePath").value.trim();
+      if (!path) return toast("Enter a file path to shred.", true);
+      if (!confirm(`PERMANENTLY shred "${path}" with 3-pass DoD 5220.22-M overwrite?\nThis cannot be undone!`)) return;
+      const r = await api("/api/protect/shred", "POST", { path });
+      if (!r.ok) toast(r.error, true);
+      else {
+        toast("File permanently shredded (3 passes)");
+        document.getElementById("shredFilePath").value = "";
+      }
+    })
+  );
 
   // Updater controls
   document.getElementById("btnCheckUpdates").addEventListener("click", checkSoftwareUpdates);
@@ -1062,25 +1251,29 @@ function bindEvents() {
 
   // Monitor & Rescue subtabs
   document.querySelectorAll("[data-mon-tab]").forEach((b) => {
-    b.addEventListener("click", () => {
-      document.querySelectorAll("[data-mon-tab]").forEach((x) => x.classList.toggle("active", x === b));
-      document.getElementById("mon-live-panel").classList.toggle("hidden", b.dataset.monTab !== "live");
-      document.getElementById("mon-rescue-panel").classList.toggle("hidden", b.dataset.monTab !== "rescue");
-      if (b.dataset.monTab === "rescue") loadRescueList();
-    });
+    b.addEventListener("click", () => setMonitorSubTab(b.dataset.monTab));
   });
-  document.getElementById("btnMonCleanRam").addEventListener("click", async () => {
-    const r = await api("/api/speedup/ram-clean", "POST");
-    toast(`RAM Cleaned: released ${r.released_fmt}`);
-    fetchMonitorSnapshot(false);
-  });
+  const btnMonCleanRam = document.getElementById("btnMonCleanRam");
+  btnMonCleanRam.addEventListener("click", () =>
+    runWithButton(btnMonCleanRam, "Cleaning...", async () => {
+      const r = await api("/api/speedup/ram-clean", "POST");
+      toast(`RAM Cleaned: released ${r.released_fmt}`);
+      await fetchMonitorSnapshot(false);
+    })
+  );
   document.getElementById("btnRefreshRescue").addEventListener("click", loadRescueList);
 
   // Settings Modal
   document.getElementById("btnOpenSettings").addEventListener("click", openSettingsModal);
-  document.getElementById("btnCloseSettings").addEventListener("click", () =>
-    document.getElementById("settingsModal").classList.add("hidden")
-  );
+  document.getElementById("btnCloseSettings").addEventListener("click", closeSettingsModal);
+  document.getElementById("settingsModal").addEventListener("click", (e) => {
+    if (e.target.id === "settingsModal") closeSettingsModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !document.getElementById("settingsModal").classList.contains("hidden")) {
+      closeSettingsModal();
+    }
+  });
   document.querySelectorAll("[data-set-tab]").forEach((b) => {
     b.addEventListener("click", () => {
       document.querySelectorAll("[data-set-tab]").forEach((x) => x.classList.toggle("active", x === b));
@@ -1089,29 +1282,40 @@ function bindEvents() {
       });
     });
   });
-  document.getElementById("btnSaveSettings").addEventListener("click", async () => {
-    const r = await api("/api/settings/update", "POST", {
-      theme: document.getElementById("setTheme").value,
-      font_size: document.getElementById("setFontSize").value,
-      temp_keep_days: Number(document.getElementById("setTempDays").value || 1),
-      secure_delete_dod: document.getElementById("setDodDelete").checked,
-    });
-    state.config = r.config;
-    applyThemeAndFont();
-    toast("Settings saved");
-    document.getElementById("settingsModal").classList.add("hidden");
-  });
+  const btnSaveSettings = document.getElementById("btnSaveSettings");
+  btnSaveSettings.addEventListener("click", () =>
+    runWithButton(btnSaveSettings, "Saving...", async () => {
+      const r = await api("/api/settings/update", "POST", {
+        theme: document.getElementById("setTheme").value,
+        font_size: document.getElementById("setFontSize").value,
+        temp_keep_days: Number(document.getElementById("setTempDays").value || 1),
+        secure_delete_dod: document.getElementById("setDodDelete").checked,
+      });
+      state.config = r.config;
+      applyThemeAndFont();
+      toast("Settings saved");
+      closeSettingsModal();
+    })
+  );
   document.getElementById("btnResetSettings").addEventListener("click", async () => {
-    const r = await api("/api/settings/reset", "POST");
-    state.config = r.config;
-    applyThemeAndFont();
-    openSettingsModal();
-    toast("Settings reset to recommended defaults");
+    try {
+      const r = await api("/api/settings/reset", "POST");
+      state.config = r.config;
+      applyThemeAndFont();
+      openSettingsModal();
+      toast("Settings reset to recommended defaults");
+    } catch (err) {
+      toast(err.message, true);
+    }
   });
   document.getElementById("btnClearLogs").addEventListener("click", async () => {
-    await api("/api/logs/clear", "POST");
-    document.getElementById("activityLogBox").textContent = "(No activity logged yet)";
-    toast("Activity logs cleared");
+    try {
+      await api("/api/logs/clear", "POST");
+      document.getElementById("activityLogBox").textContent = "(No activity logged yet)";
+      toast("Activity logs cleared");
+    } catch (err) {
+      toast(err.message, true);
+    }
   });
 }
 

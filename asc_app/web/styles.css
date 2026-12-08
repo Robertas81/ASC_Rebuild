@@ -4,6 +4,7 @@
   --bg-card: #152436;
   --bg-hover: #1b2f47;
   --border: #233852;
+  --row-sep: rgba(255, 255, 255, 0.06);
   --text: #e6f0fa;
   --muted: #8ea7c2;
   --accent: #00d9be;
@@ -21,6 +22,7 @@ html[data-theme="light"] {
   --bg-card: #ffffff;
   --bg-hover: #f1f6fb;
   --border: #d5e0ec;
+  --row-sep: rgba(16, 32, 51, 0.08);
   --text: #102033;
   --muted: #566e88;
   --accent: #00a995;
@@ -549,11 +551,12 @@ html, body {
   font-weight: 600;
   position: sticky;
   top: 0;
+  z-index: 2;
   background: var(--bg-card);
 }
 .data-table td {
   padding: 8px 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid var(--row-sep);
   vertical-align: middle;
   word-break: break-word;
 }
@@ -772,5 +775,7 @@ html, body {
 @media (max-width: 960px) {
   .app-shell { grid-template-columns: 72px 1fr; }
   .brand-text, .nav-label, .priv-pill { display: none; }
+  #btnOpenSettings { font-size: 0; padding: 8px 0; text-align: center; }
+  #btnOpenSettings::before { content: "\2699"; font-size: 18px; }
   .speedup-top-grid, .protect-grid, .telemetry-grid, .results-split { grid-template-columns: 1fr; }
 }

@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import json
 import mimetypes
-import os
 import secrets
 import threading
 import urllib.parse
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -22,6 +20,8 @@ from .engines.protect_engine import ProtectEngine
 from .engines.speedup_engine import SpeedUpEngine
 from .engines.updater_engine import SoftwareUpdaterEngine
 from .win_native import is_admin, open_in_explorer
+
+MAX_BODY_BYTES = 4 * 1024 * 1024
 
 
 class ASCBackend:
@@ -51,14 +51,40 @@ def create_server(
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:
-            return  # Keep stdout clean
+            return
 
-        def _send_json(self, payload: Any, status: int = 200) -> None:
+        def _add_security_headers(self, is_html: bool = False) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            if is_html:
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; connect-src 'self'",
+                )
+
+        def _check_host(self) -> bool:
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            actual_port = self.server.server_address[1]
+            allowed = {
+                f"127.0.0.1:{actual_port}",
+                f"localhost:{actual_port}",
+                "127.0.0.1",
+                "localhost",
+            }
+            return host_hdr in allowed
+
+        def _send_json(self, payload: Any, status: int = 200, close: bool = False) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if close:
+                self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
+            if close:
+                self.send_header("Connection", "close")
+            self._add_security_headers(is_html=False)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -68,41 +94,54 @@ def create_server(
                 return
             data = file_path.read_bytes()
             ctype, _ = mimetypes.guess_type(str(file_path))
+            is_html = False
             if file_path.suffix == ".js":
                 ctype = "application/javascript; charset=utf-8"
             elif file_path.suffix == ".css":
                 ctype = "text/css; charset=utf-8"
             elif file_path.suffix == ".html":
                 ctype = "text/html; charset=utf-8"
+                is_html = True
             self.send_response(200)
             self.send_header("Content-Type", ctype or "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
+            self._add_security_headers(is_html=is_html)
             self.end_headers()
             self.wfile.write(data)
 
-        def _check_auth(self, query: dict[str, list[str]]) -> bool:
+        def _check_auth(self) -> bool:
             hdr = self.headers.get("X-ASC-Token", "")
-            qtok = (query.get("token") or [""])[0]
-            return secrets.compare_digest(hdr, backend.token) or secrets.compare_digest(qtok, backend.token)
+            return bool(hdr) and secrets.compare_digest(hdr, backend.token)
 
-        def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            if length <= 0 or length > 4 * 1024 * 1024:
-                return {}
+        def _read_json_body(self) -> tuple[dict[str, Any] | None, int, str]:
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None, 400, "Invalid Content-Length header"
+            if length < 0:
+                return None, 400, "Negative Content-Length"
+            if length > MAX_BODY_BYTES:
+                return None, 413, "Request body too large"
+            if length == 0:
+                return {}, 200, ""
             raw = self.rfile.read(length)
             try:
                 val = json.loads(raw.decode("utf-8"))
-                return val if isinstance(val, dict) else {}
+                if not isinstance(val, dict):
+                    return None, 400, "JSON body must be an object"
+                return val, 200, ""
             except Exception:
-                return {}
+                return None, 400, "Malformed JSON body"
 
         def do_GET(self) -> None:
+            if not self._check_host():
+                self._send_json({"error": "Forbidden host"}, 403, close=True)
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
 
-            # Static web UI
             if path in ("/", "/index.html"):
                 self._send_file(web_dir / "index.html")
                 return
@@ -114,7 +153,7 @@ def create_server(
                 self._send_json({"error": "Not found"}, 404)
                 return
 
-            if not self._check_auth(query):
+            if not self._check_auth():
                 self._send_json({"error": "Unauthorized"}, 401)
                 return
 
@@ -166,17 +205,22 @@ def create_server(
                 self._send_json({"error": str(exc)}, 500)
 
         def do_POST(self) -> None:
+            if not self._check_host():
+                self._send_json({"error": "Forbidden host"}, 403, close=True)
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
-            query = urllib.parse.parse_qs(parsed.query)
 
-            if not self._check_auth(query):
-                self._send_json({"error": "Unauthorized"}, 401)
+            if not self._check_auth():
+                self._send_json({"error": "Unauthorized"}, 401, close=True)
                 return
 
-            body = self._read_json_body()
+            body, err_code, err_msg = self._read_json_body()
+            if body is None:
+                self._send_json({"error": err_msg}, err_code, close=(err_code == 413))
+                return
+
             try:
-                # --- Care ---
                 if path == "/api/care/scan":
                     res = backend.care.start_scan(
                         mode=str(body.get("mode", "ai")),
@@ -190,7 +234,6 @@ def create_server(
                 elif path == "/api/care/fix":
                     res = backend.care.start_fix(selected_item_ids=body.get("item_ids"))
                     self._send_json(res)
-                # --- Custom Clean ---
                 elif path == "/api/custom-clean/large":
                     res = backend.custom_clean.scan_large_files(
                         root_path=str(body.get("root", "")),
@@ -205,8 +248,10 @@ def create_server(
                     self._send_json(res)
                 elif path == "/api/custom-clean/delete":
                     paths = body.get("paths") or []
+                    if not isinstance(paths, list):
+                        self._send_json({"error": "paths must be a list"}, 400)
+                        return
                     self._send_json(backend.custom_clean.delete_files_safe(paths))
-                # --- Speed Up ---
                 elif path == "/api/speedup/turbo":
                     res = backend.speedup.toggle_turbo_boost(
                         enable=bool(body.get("enable", False)),
@@ -226,26 +271,21 @@ def create_server(
                 elif path == "/api/speedup/deep/apply":
                     res = backend.speedup.apply_deep_optimizations(body.get("tweak_ids"))
                     self._send_json(res)
-                # --- Protect ---
                 elif path == "/api/protect/reinforce/apply":
                     self._send_json(backend.protect.apply_reinforce(body.get("rule_ids")))
                 elif path == "/api/protect/browser/clean":
                     self._send_json(backend.protect.clean_browser_cache(str(body.get("browser", ""))))
                 elif path == "/api/protect/shred":
                     self._send_json(backend.protect.shred_file(str(body.get("path", ""))))
-                # --- Software Updater ---
                 elif path == "/api/updater/upgrade":
                     self._send_json(backend.updater.upgrade_package(str(body.get("package_id", ""))))
-                # --- Monitor ---
                 elif path == "/api/monitor/end-task":
                     self._send_json(backend.monitor.end_task(int(body.get("pid", 0))))
-                # --- Rescue Center ---
                 elif path == "/api/rescue/restore":
                     self._send_json(backend.store.restore_rescue_snapshot(str(body.get("id", ""))))
                 elif path == "/api/rescue/delete":
                     ok = backend.store.delete_rescue_snapshot(str(body.get("id", "")))
                     self._send_json({"ok": ok})
-                # --- Settings & Ignore & Helpers ---
                 elif path == "/api/settings/update":
                     cfg = backend.store.update_config(body)
                     self._send_json({"ok": True, "config": cfg})
@@ -253,11 +293,11 @@ def create_server(
                     cfg = backend.store.reset_config()
                     self._send_json({"ok": True, "config": cfg})
                 elif path == "/api/ignore/add":
-                    entry = backend.store.add_ignore(
-                        module=str(body.get("module", "")),
-                        target=str(body.get("target", "")),
-                        label=str(body.get("label", "")),
-                    )
+                    mod = str(body.get("module", ""))
+                    tgt = str(body.get("target", ""))
+                    lbl = str(body.get("label", ""))
+                    entry = backend.store.add_ignore(module=mod, target=tgt, label=lbl)
+                    backend.care.remove_ignored_from_state(mod, tgt)
                     self._send_json({"ok": True, "entry": entry})
                 elif path == "/api/ignore/remove":
                     ok = backend.store.remove_ignore(str(body.get("id", "")))
